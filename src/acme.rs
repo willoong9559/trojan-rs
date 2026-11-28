@@ -53,6 +53,7 @@ impl AcmeManager {
             TransportMode::Grpc | TransportMode::Tcp => {
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()]
             }
+            TransportMode::NaiveProxy => vec![b"h2".to_vec()],
             TransportMode::WebSocket => vec![b"http/1.1".to_vec()],
         };
         AcmeTls {

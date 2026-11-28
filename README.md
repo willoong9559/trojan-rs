@@ -1,6 +1,6 @@
 # Trojan-RS
 
-Rust 实现的 Trojan 服务端，支持 TCP、WebSocket、gRPC 与 REALITY。
+Rust 实现的多协议代理服务端，支持 TCP、WebSocket、gRPC、REALITY 与 NaiveProxy HTTP/2 CONNECT。
 
 ## 构建与运行
 
@@ -33,7 +33,7 @@ cargo build --release
 
 ## 配置
 
-`[server]` 定义共享的资源限制；`[server.grpc]` 定义 gRPC 共享限制，`[server.acme]` 为可选的内置 ACME 设置。每个 `[[inbounds]]` 必须设置自己的 `protocol` 和 `password`。`trojan` 与 `shadowsocks` 的 `password` 是普通密码；`vless` 和 `vmess` 的 `password` 必须是 UUID。`listen` 是 Socket 地址数组，因此 `0.0.0.0:PORT` 与 `[::]:PORT` 可以同时监听同一端口的 IPv4 和 IPv6。
+`[server]` 定义共享的资源限制；`[server.grpc]` 定义 HTTP/2 入站（gRPC 与 NaiveProxy）共享限制，`[server.acme]` 为可选的内置 ACME 设置。每个 `[[inbounds]]` 必须设置自己的 `protocol` 和 `password`。`trojan`、`shadowsocks` 与 `naiveproxy` 的 `password` 是普通密码；`vless` 和 `vmess` 的 `password` 必须是 UUID。`listen` 是 Socket 地址数组，因此 `0.0.0.0:PORT` 与 `[::]:PORT` 可以同时监听同一端口的 IPv4 和 IPv6。
 
 ```toml
 [server]
@@ -58,7 +58,7 @@ block_private_addresses = true
 # allow_ports = [80, 443]
 # deny_ports = [25]
 
-# 所有 gRPC 入口共享这些限制。
+# 所有 HTTP/2（gRPC 与 NaiveProxy）入口共享这些限制。
 [server.grpc]
 max_concurrent_streams = 128
 max_read_buffer_bytes = 65536 # 未消费的 HTTP/2 DATA 缓冲上限。
@@ -141,11 +141,20 @@ protocol = "shadowsocks"
 password = "ss-strong-password"
 shadowsocks_method = "chacha20-ietf-poly1305"
 
+# 8. NaiveProxy HTTP/2 CONNECT over TLS
+[[inbounds]]
+tag = "naiveproxy-h2"
+listen = ["0.0.0.0:4433", "[::]:4433"]
+protocol = "naiveproxy"
+username = "proxy-user"
+password = "proxy-strong-password"
+tls = { cert = "/etc/trojan-rs/cert.pem", key = "/etc/trojan-rs/key.pem" }
+
 [log]
 level = "info"
 ```
 
-`protocol` 必须为 `trojan`、`vless`、`vmess` 或 `shadowsocks`；`transport` 可取：`tcp`、`websocket`、`grpc`。`ws_host`、`ws_path` 只用于 WebSocket；`grpc_service_name` 只用于 gRPC。`unix_path` 为 Unix Domain Socket 路径；它可以与 `listen` 同时配置，但不能用于 REALITY。
+`protocol` 必须为 `trojan`、`vless`、`vmess`、`shadowsocks` 或 `naiveproxy`；`transport` 可取：`tcp`、`websocket`、`grpc`。`ws_host`、`ws_path` 只用于 WebSocket；`grpc_service_name` 只用于 gRPC。`unix_path` 为 Unix Domain Socket 路径；它可以与 `listen` 同时配置，但不能用于 REALITY 或 NaiveProxy。
 
 ## 热加载配置
 
@@ -158,6 +167,8 @@ systemctl kill --signal=HUP trojan-rs
 也可在 systemd 单元的 `[Service]` 中加入 `ExecReload=/bin/kill -HUP $MAINPID`，之后使用 `systemctl reload trojan-rs`。新配置会先完整解析和验证；验证失败会保留当前运行配置。成功后旧入口停止接收新连接、由新入口接管，已建立的连接保持运行直至自行结束；共享连接限制会在不忽略已有连接计数的前提下更新。`[server.outbound]` 会同步替换并用于后续目标连接。`[log]` 的日志等级在进程启动时初始化，修改它需要重启。更改 `[server.acme]` 的内容需要重启进程，以避免重复运行证书续期任务；Windows 不支持 `SIGHUP`，需重启服务。
 
 Shadowsocks 可使用 `tcp`、`websocket`、`grpc` 传输，也可组合 TLS、ACME 或 REALITY；其加密流位于这些外层之内。入口必须配置 `shadowsocks_method`，可选值为 `none`、`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`。后三者使用标准 Shadowsocks AEAD TCP 格式；`none` 不提供加密或有效认证，不建议用于公网。普通裸 `ss://` 客户端只能连接原生 TCP Shadowsocks；使用外层传输时，客户端必须配置相同的封装。
+
+NaiveProxy 只需设置 `protocol = "naiveproxy"`，其 HTTP/2 CONNECT 载体由协议本身确定，不需要 `transport` 字段。入口的 `username` 与 `password` 分别对应客户端的用户名与密码，且必须启用 `tls` 或 `acme = true`。服务端使用标准 HTTP Basic `Proxy-Authorization` 验证，只通过 ALPN 提供 HTTP/2 CONNECT；当客户端发送 `padding` 请求头时，服务端会以随机长度的 `padding` 响应头确认协商，并按 NaiveProxy 规范对双向前八个数据块加入随机填充。
 
 VLESS 支持 TCP 与标准 UDP。VLESS UDP 使用请求头中的单一目标地址和 `u16` 长度分包。
 

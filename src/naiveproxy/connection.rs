@@ -1,0 +1,366 @@
+use anyhow::Result;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use bytes::Bytes;
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::FutureExt;
+use h2::server;
+use http::{header, Method, Response, StatusCode};
+use rand::Rng as _;
+use std::io;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Duration;
+use tracing::{debug, info, warn};
+
+use super::transport::NaiveH2Transport;
+use crate::grpc::{GrpcLimits, GRPC_FLOW_CONTROL_TIMEOUT_SECS, MAX_FRAME_SIZE};
+use crate::socks5::Address;
+
+const CONNECTION_IDLE_TIMEOUT_SECS: u64 = 600;
+const PREAMBLE_RESPONSE: &[u8] =
+    b"<!doctype html><html><head><title>Welcome</title></head><body><h1>Welcome</h1></body></html>";
+
+#[derive(Clone)]
+pub struct Credentials {
+    pub username: String,
+    pub password: String,
+}
+
+pub struct NaiveConnect {
+    pub transport: NaiveH2Transport,
+    pub target: Address,
+}
+
+pub struct NaiveProxyConnection<S> {
+    h2_conn: server::Connection<S, Bytes>,
+    credentials: Credentials,
+    limits: GrpcLimits,
+}
+
+impl<S> NaiveProxyConnection<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    pub async fn with_limits(
+        stream: S,
+        credentials: Credentials,
+        limits: GrpcLimits,
+    ) -> io::Result<Self> {
+        let h2_conn = server::Builder::new()
+            .max_frame_size(MAX_FRAME_SIZE)
+            .max_concurrent_streams(limits.max_concurrent_streams)
+            .handshake(stream)
+            .await
+            .map_err(|e| io::Error::other(format!("h2 handshake: {e}")))?;
+        Ok(Self {
+            h2_conn,
+            credentials,
+            limits,
+        })
+    }
+
+    pub async fn run<F, Fut>(self, handler: F) -> Result<()>
+    where
+        F: Fn(NaiveConnect) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        let mut h2_conn = self.h2_conn;
+        let credentials = self.credentials;
+        let limits = self.limits;
+        let mut handlers = FuturesUnordered::new();
+        let mut connection_open = true;
+
+        while connection_open || !handlers.is_empty() {
+            let accepted = if handlers.is_empty() {
+                tokio::select! {
+                    accepted = h2_conn.accept() => Some(accepted),
+                    _ = tokio::time::sleep(Duration::from_secs(CONNECTION_IDLE_TIMEOUT_SECS)) => {
+                        info!("Closing idle NaiveProxy HTTP/2 connection");
+                        None
+                    }
+                }
+            } else if connection_open {
+                tokio::select! {
+                    accepted = h2_conn.accept() => Some(accepted),
+                    completed = handlers.next() => { log_result(completed); continue; }
+                }
+            } else {
+                log_result(handlers.next().await);
+                continue;
+            };
+
+            let Some(accepted) = accepted else { break };
+            match accepted {
+                Some(Ok((request, mut respond))) => {
+                    if matches!(request.method(), &Method::GET | &Method::HEAD) {
+                        let response = Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                            .body(())
+                            .unwrap();
+                        match respond.send_response(response, request.method() == Method::HEAD) {
+                            Ok(mut body) if request.method() == Method::GET => {
+                                let _ = body.send_data(Bytes::from_static(PREAMBLE_RESPONSE), true);
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                warn!(%error, "Failed to send NaiveProxy preamble response")
+                            }
+                        }
+                        continue;
+                    }
+                    if request.method() != Method::CONNECT {
+                        let response = Response::builder()
+                            .status(StatusCode::METHOD_NOT_ALLOWED)
+                            .body(())
+                            .unwrap();
+                        let _ = respond.send_response(response, true);
+                        continue;
+                    }
+                    if !authorized(request.headers(), &credentials) {
+                        let response = Response::builder()
+                            .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                            .header(header::PROXY_AUTHENTICATE, "Basic realm=\"trojan-rs\"")
+                            .body(())
+                            .unwrap();
+                        let _ = respond.send_response(response, true);
+                        continue;
+                    }
+                    let Some(target) = request.uri().authority().and_then(parse_authority) else {
+                        let response = Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(())
+                            .unwrap();
+                        let _ = respond.send_response(response, true);
+                        continue;
+                    };
+                    let padding = request.headers().contains_key("padding");
+                    let mut response = Response::builder().status(StatusCode::OK);
+                    if padding {
+                        response = response.header("padding", random_padding_header(30..=62));
+                    }
+                    let send_stream = match respond.send_response(response.body(()).unwrap(), false)
+                    {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            warn!(%error, "Failed to send NaiveProxy response");
+                            continue;
+                        }
+                    };
+                    let transport = NaiveH2Transport::with_flow_control_timeout(
+                        request.into_body(),
+                        send_stream,
+                        Duration::from_secs(GRPC_FLOW_CONTROL_TIMEOUT_SECS),
+                        limits,
+                        padding,
+                    );
+                    debug!(target = %target.to_key(), padding, active_streams = handlers.len() + 1, "Accepted NaiveProxy CONNECT stream");
+                    let handler = Arc::clone(&handler);
+                    handlers.push(
+                        AssertUnwindSafe(handler(NaiveConnect { transport, target }))
+                            .catch_unwind(),
+                    );
+                }
+                Some(Err(error)) => {
+                    return Err(anyhow::anyhow!(
+                        "NaiveProxy HTTP/2 connection error: {error}"
+                    ))
+                }
+                None => connection_open = false,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn log_result(result: Option<std::thread::Result<Result<()>>>) {
+    match result {
+        Some(Ok(Ok(()))) => debug!("NaiveProxy stream handler finished"),
+        Some(Ok(Err(error))) => warn!(%error, "NaiveProxy stream handler failed"),
+        Some(Err(_)) => warn!("NaiveProxy stream handler panicked"),
+        None => {}
+    }
+}
+
+fn authorized(headers: &http::HeaderMap, credentials: &Credentials) -> bool {
+    let Some(value) = headers
+        .get(header::PROXY_AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some((scheme, encoded)) = value.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return false;
+    }
+    let Ok(decoded) = STANDARD.decode(encoded) else {
+        return false;
+    };
+    decoded == format!("{}:{}", credentials.username, credentials.password).as_bytes()
+}
+
+fn parse_authority(authority: &http::uri::Authority) -> Option<Address> {
+    let port = authority.port_u16()?;
+    let host = authority.host();
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(match ip {
+            std::net::IpAddr::V4(ip) => Address::IPv4(ip.octets(), port),
+            std::net::IpAddr::V6(ip) => Address::IPv6(ip.octets(), port),
+        });
+    }
+    (!host.is_empty()).then(|| Address::Domain(host.to_owned(), port))
+}
+
+fn random_padding_header(length: std::ops::RangeInclusive<usize>) -> String {
+    const ALPHABET: &[u8] = b"!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut rng = rand::rng();
+    let len = rng.random_range(length);
+    (0..len)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        authorized, parse_authority, random_padding_header, Credentials, NaiveProxyConnection,
+        PREAMBLE_RESPONSE,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use bytes::Bytes;
+    use futures_util::future::poll_fn;
+    use h2::client;
+    use http::Request;
+    use http::{header, HeaderMap, StatusCode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{timeout, Duration};
+
+    #[test]
+    fn basic_credentials_and_connect_target_are_parsed() {
+        let credentials = Credentials {
+            username: "user".into(),
+            password: "password".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::PROXY_AUTHORIZATION,
+            format!("Basic {}", STANDARD.encode("user:password"))
+                .parse()
+                .unwrap(),
+        );
+        assert!(authorized(&headers, &credentials));
+        let authority: http::uri::Authority = "[2001:db8::1]:443".parse().unwrap();
+        assert_eq!(
+            parse_authority(&authority).unwrap().to_key(),
+            "[2001:db8::1]:443"
+        );
+    }
+
+    #[test]
+    fn server_padding_header_has_the_negotiated_size() {
+        let value = random_padding_header(30..=62);
+        assert!((30..=62).contains(&value.len()));
+        assert!(value.is_ascii());
+    }
+
+    #[tokio::test]
+    async fn connect_stream_authenticates_and_exchanges_padded_data() {
+        let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            let connection = NaiveProxyConnection::with_limits(
+                server_io,
+                Credentials {
+                    username: "user".into(),
+                    password: "password".into(),
+                },
+                crate::grpc::GrpcLimits::default(),
+            )
+            .await
+            .unwrap();
+            connection
+                .run(|mut connect| async move {
+                    let mut received = [0; 3];
+                    connect.transport.read_exact(&mut received).await?;
+                    assert_eq!(&received, b"hey");
+                    connect.transport.write_all(b"ok").await?;
+                    connect.transport.shutdown().await?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+
+        let (mut sender, client_connection) = client::Builder::new()
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        let client_driver = tokio::spawn(async move {
+            let _ = client_connection.await;
+        });
+        let preamble = Request::builder().method("GET").uri("/").body(()).unwrap();
+        let (preamble_response, _) = sender.send_request(preamble, true).unwrap();
+        let preamble_response = timeout(Duration::from_secs(2), preamble_response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preamble_response.status(), StatusCode::OK);
+        let mut preamble_body = preamble_response.into_body();
+        let preamble_data = timeout(
+            Duration::from_secs(2),
+            poll_fn(|cx| preamble_body.poll_data(cx)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(preamble_data.as_ref(), PREAMBLE_RESPONSE);
+        drop(preamble_body);
+        let request = Request::builder()
+            .method("CONNECT")
+            .uri("example.com:443")
+            .header(
+                header::PROXY_AUTHORIZATION,
+                format!("Basic {}", STANDARD.encode("user:password")),
+            )
+            .header("padding", "client-random-header")
+            .body(())
+            .unwrap();
+        let (response, mut request_body) = sender.send_request(request, false).unwrap();
+        let response = timeout(Duration::from_secs(2), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.headers().contains_key("padding"));
+        request_body
+            .send_data(Bytes::from_static(&[0, 3, 1, b'h', b'e', b'y', 0]), true)
+            .unwrap();
+
+        let mut response_body = response.into_body();
+        let mut bytes = Vec::new();
+        while let Some(data) = timeout(
+            Duration::from_secs(2),
+            poll_fn(|cx| response_body.poll_data(cx)),
+        )
+        .await
+        .unwrap()
+        {
+            bytes.extend_from_slice(&data.unwrap());
+        }
+        assert_eq!(u16::from_be_bytes([bytes[0], bytes[1]]), 2);
+        assert_eq!(&bytes[3..5], b"ok");
+
+        drop(response_body);
+        drop(request_body);
+        drop(sender);
+        timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        client_driver.abort();
+    }
+}

@@ -21,6 +21,7 @@ rustls-reality = { package = "rustls", path = "vendor/rustls-reality/rustls" }
 rustls-pemfile = "2.2.0"
 aws-lc-rs = "1.18"
 base64 = "0.22"
+rand = "0.9"
 rcgen = { version = "0.14", features = ["aws_lc_rs"] }
 subtle = "2.6"
 serde = { version = "1.0", features = ["derive"] }

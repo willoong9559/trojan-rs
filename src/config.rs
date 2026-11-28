@@ -57,6 +57,7 @@ pub enum InboundProtocol {
     Vless,
     Vmess,
     Shadowsocks,
+    Naiveproxy,
 }
 
 /// A listener declared in TOML's `[[inbounds]]` array.
@@ -71,6 +72,9 @@ pub struct InboundSettings {
     pub transport: InboundTransport,
     pub protocol: InboundProtocol,
     pub password: String,
+    /// HTTP Basic user name required by `protocol = "naiveproxy"`.
+    #[serde(default)]
+    pub username: Option<String>,
     /// Shadowsocks cipher. Required when `protocol = "shadowsocks"`.
     #[serde(default)]
     pub shadowsocks_method: Option<String>,
@@ -115,6 +119,12 @@ pub struct ServerConfig {
 
     #[arg(skip)]
     pub enable_grpc: bool,
+
+    #[arg(skip)]
+    pub enable_naiveproxy: bool,
+
+    #[arg(skip)]
+    pub naive_username: Option<String>,
 
     #[arg(skip)]
     pub ws_host: Option<String>,
@@ -330,6 +340,21 @@ impl ServerConfig {
                     "shadowsocks_method can only be used with protocol = \"shadowsocks\""
                 ));
             }
+            if inbound.protocol == InboundProtocol::Naiveproxy {
+                if inbound.transport != InboundTransport::Tcp {
+                    return Err(anyhow!(
+                        "naiveproxy has a built-in HTTP/2 transport; omit transport or use tcp"
+                    ));
+                }
+                normalize_required_value(inbound.username.clone().unwrap_or_default(), "username")?;
+                if inbound.tls.is_none() && !inbound.acme {
+                    return Err(anyhow!("naiveproxy requires tls or acme"));
+                }
+            } else if inbound.username.is_some() {
+                return Err(anyhow!(
+                    "username can only be used with protocol = \"naiveproxy\""
+                ));
+            }
             if inbound.vmess_alter_id > crate::vmess::MAX_LEGACY_ALTER_ID {
                 return Err(anyhow!(
                     "vmess_alter_id must not exceed {}",
@@ -365,6 +390,9 @@ impl ServerConfig {
                     "ACME requires a TCP listener and cannot use unix_path"
                 ));
             }
+            if inbound.protocol == InboundProtocol::Naiveproxy && inbound.unix_path.is_some() {
+                return Err(anyhow!("naiveproxy requires a TCP listener"));
+            }
 
             for listen in &inbound.listen {
                 let address: SocketAddr = listen.parse().map_err(|_| {
@@ -378,6 +406,9 @@ impl ServerConfig {
                 config.inbound_tag = inbound.tag.clone();
                 config.enable_ws = matches!(inbound.transport, InboundTransport::WebSocket);
                 config.enable_grpc = matches!(inbound.transport, InboundTransport::Grpc);
+                config.enable_naiveproxy = inbound.protocol == InboundProtocol::Naiveproxy;
+                config.naive_username =
+                    normalize_optional_value(inbound.username.clone(), "username")?;
                 config.ws_host = inbound.ws_host.clone();
                 config.ws_path = normalize_ws_path(inbound.ws_path.clone())?;
                 config.grpc_service_name =
@@ -431,6 +462,9 @@ impl ServerConfig {
                 )?;
                 config.enable_ws = matches!(inbound.transport, InboundTransport::WebSocket);
                 config.enable_grpc = matches!(inbound.transport, InboundTransport::Grpc);
+                config.enable_naiveproxy = inbound.protocol == InboundProtocol::Naiveproxy;
+                config.naive_username =
+                    normalize_optional_value(inbound.username.clone(), "username")?;
                 config.ws_host = inbound.ws_host.clone();
                 config.ws_path = normalize_ws_path(inbound.ws_path.clone())?;
                 config.grpc_service_name =
@@ -715,6 +749,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::Tcp,
             protocol: InboundProtocol::Trojan,
             password: "your_password_here".to_string(),
+            username: None,
             shadowsocks_method: None,
             vmess_alter_id: 0,
             unix_path: None,
@@ -731,6 +766,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::WebSocket,
             protocol: InboundProtocol::Trojan,
             password: "your_password_here".to_string(),
+            username: None,
             shadowsocks_method: None,
             vmess_alter_id: 0,
             unix_path: None,
@@ -747,6 +783,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::Grpc,
             protocol: InboundProtocol::Trojan,
             password: "your_password_here".to_string(),
+            username: None,
             shadowsocks_method: None,
             vmess_alter_id: 0,
             unix_path: None,
@@ -763,6 +800,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::Tcp,
             protocol: InboundProtocol::Vmess,
             password: "01234567-89ab-cdef-0123-456789abcdef".to_string(),
+            username: None,
             shadowsocks_method: None,
             vmess_alter_id: 0,
             unix_path: None,
@@ -779,6 +817,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::WebSocket,
             protocol: InboundProtocol::Trojan,
             password: "your_password_here".to_string(),
+            username: None,
             shadowsocks_method: None,
             vmess_alter_id: 0,
             unix_path: Some("/run/trojan-rs/trojan.sock".to_string()),
@@ -795,6 +834,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::Tcp,
             protocol: InboundProtocol::Shadowsocks,
             password: "your_password_here".to_string(),
+            username: None,
             shadowsocks_method: Some("chacha20-ietf-poly1305".to_string()),
             vmess_alter_id: 0,
             unix_path: None,
@@ -802,6 +842,23 @@ fn example_inbounds() -> Vec<InboundSettings> {
             ws_path: None,
             grpc_service_name: None,
             tls: None,
+            acme: false,
+            reality: None,
+        },
+        InboundSettings {
+            tag: Some("naiveproxy-h2".to_string()),
+            listen: vec!["0.0.0.0:4433".to_string(), "[::]:4433".to_string()],
+            transport: InboundTransport::Tcp,
+            protocol: InboundProtocol::Naiveproxy,
+            password: "your_password_here".to_string(),
+            username: Some("proxy-user".to_string()),
+            shadowsocks_method: None,
+            vmess_alter_id: 0,
+            unix_path: None,
+            ws_host: None,
+            ws_path: None,
+            grpc_service_name: None,
+            tls: tls(),
             acme: false,
             reality: None,
         },
@@ -834,7 +891,21 @@ impl TomlConfig {
             inbounds: example_inbounds(),
         };
 
-        let toml_str = toml::to_string_pretty(&example)?;
+        let mut value = toml::Value::try_from(example)?;
+        if let Some(inbounds) = value
+            .get_mut("inbounds")
+            .and_then(toml::Value::as_array_mut)
+        {
+            for inbound in inbounds {
+                let Some(table) = inbound.as_table_mut() else {
+                    continue;
+                };
+                if table.get("protocol").and_then(toml::Value::as_str) == Some("naiveproxy") {
+                    table.remove("transport");
+                }
+            }
+        }
+        let toml_str = toml::to_string_pretty(&value)?;
         fs::write(path, toml_str)?;
         Ok(())
     }
@@ -848,6 +919,8 @@ impl TomlConfig {
             protocol: InboundProtocol::Trojan,
             enable_ws: false,
             enable_grpc: false,
+            enable_naiveproxy: false,
+            naive_username: None,
             ws_host: None,
             ws_path: None,
             grpc_service_name: None,
@@ -1241,6 +1314,41 @@ mod tests {
         ])
         .unwrap();
         assert!(config.check_config);
+    }
+
+    #[test]
+    fn naiveproxy_uses_its_built_in_transport_and_requires_username_and_tls() {
+        let valid = toml::from_str::<super::TomlConfig>(
+            r#"
+                [server]
+
+                [[inbounds]]
+                listen = ["127.0.0.1:0"]
+                protocol = "naiveproxy"
+                password = "password"
+                username = "user"
+                tls = { cert = "cert.pem", key = "key.pem" }
+            "#,
+        )
+        .unwrap()
+        .to_server_config();
+        let expanded = valid.expand_inbounds().unwrap();
+        assert!(expanded[0].enable_naiveproxy);
+        assert_eq!(expanded[0].naive_username.as_deref(), Some("user"));
+
+        let missing_tls = toml::from_str::<super::TomlConfig>(
+            r#"
+                [server]
+                [[inbounds]]
+                listen = ["127.0.0.1:0"]
+                protocol = "naiveproxy"
+                password = "password"
+                username = "user"
+            "#,
+        )
+        .unwrap()
+        .to_server_config();
+        assert!(missing_tls.expand_inbounds().is_err());
     }
 
     #[test]

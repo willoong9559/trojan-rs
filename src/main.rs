@@ -3,6 +3,7 @@ mod config;
 mod error;
 mod grpc;
 mod logger;
+mod naiveproxy;
 mod outbound;
 mod reality;
 mod relay;
@@ -156,6 +157,7 @@ pub enum TransportMode {
     Tcp,
     WebSocket,
     Grpc,
+    NaiveProxy,
 }
 
 fn protocol_label(protocol: config::InboundProtocol) -> &'static str {
@@ -164,6 +166,7 @@ fn protocol_label(protocol: config::InboundProtocol) -> &'static str {
         config::InboundProtocol::Vless => "vless",
         config::InboundProtocol::Vmess => "vmess",
         config::InboundProtocol::Shadowsocks => "shadowsocks",
+        config::InboundProtocol::Naiveproxy => "naiveproxy",
     }
 }
 
@@ -172,6 +175,7 @@ fn transport_label(mode: TransportMode) -> &'static str {
         TransportMode::Tcp => "tcp",
         TransportMode::WebSocket => "websocket",
         TransportMode::Grpc => "grpc",
+        TransportMode::NaiveProxy => "naiveproxy",
     }
 }
 
@@ -183,6 +187,7 @@ pub struct Server {
     pub vmess_user_id: Option<[u8; 16]>,
     pub vmess_legacy_authenticator: Option<Arc<vmess::LegacyAuthenticator>>,
     pub shadowsocks_cipher: Option<shadowsocks::Cipher>,
+    pub naive_credentials: Option<naiveproxy::Credentials>,
     pub transport_mode: TransportMode,
     pub ws_host: Option<String>,
     pub ws_path: Option<String>,
@@ -498,6 +503,9 @@ where
                 .ok_or_else(|| anyhow!("Shadowsocks inbound has no configured cipher"))?;
             shadowsocks::handle_connection(cipher, stream, peer_addr).await
         }
+        config::InboundProtocol::Naiveproxy => {
+            Err(anyhow!("NaiveProxy must use its HTTP/2 CONNECT transport"))
+        }
     }
 }
 
@@ -639,6 +647,7 @@ where
                 .ok_or_else(|| anyhow!("Shadowsocks inbound has no configured cipher"))?;
             shadowsocks::handle_connection(cipher, stream, peer_addr).await
         }
+        config::InboundProtocol::Naiveproxy => Err(anyhow!("NaiveProxy cannot use gRPC transport")),
     }
 }
 
@@ -868,6 +877,7 @@ fn log_incorrect_credential(
         TransportMode::Tcp => "TCP",
         TransportMode::WebSocket => "WS",
         TransportMode::Grpc => "gRPC",
+        TransportMode::NaiveProxy => "NaiveProxy",
     };
     log::authentication(peer_addr, false);
     let protocol = match protocol {
@@ -875,6 +885,7 @@ fn log_incorrect_credential(
         config::InboundProtocol::Vless => "VLESS",
         config::InboundProtocol::Vmess => "VMess",
         config::InboundProtocol::Shadowsocks => "Shadowsocks",
+        config::InboundProtocol::Naiveproxy => "NaiveProxy",
     };
     log::warn!(peer = %peer_addr, protocol = protocol, transport = transport, "Incorrect credential");
 }
@@ -1005,6 +1016,40 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     match server.transport_mode {
+        TransportMode::NaiveProxy => {
+            let credentials = server
+                .naive_credentials
+                .clone()
+                .ok_or_else(|| anyhow!("NaiveProxy inbound has no configured credentials"))?;
+            let peer_addr_for_log = peer_addr.clone();
+            log::info!(peer = %peer_addr_for_log, "NaiveProxy HTTP/2 connection established, waiting for CONNECT streams");
+            let conn = naiveproxy::NaiveProxyConnection::with_limits(
+                stream,
+                credentials,
+                server.grpc_limits,
+            )
+            .await?;
+            let result = conn
+                .run(move |connect| {
+                    let peer_addr = peer_addr.clone();
+                    async move {
+                        log::authentication(&peer_addr, true);
+                        let mut transport = connect.transport;
+                        handle_connect(&mut transport, connect.target, Bytes::new(), peer_addr)
+                            .await
+                    }
+                })
+                .await;
+            match &result {
+                Ok(()) => {
+                    log::info!(peer = %peer_addr_for_log, "NaiveProxy HTTP/2 connection closed normally")
+                }
+                Err(error) => {
+                    log::warn!(peer = %peer_addr_for_log, %error, "NaiveProxy HTTP/2 connection closed with error")
+                }
+            }
+            result
+        }
         TransportMode::Grpc => {
             let peer_addr_for_log = peer_addr.clone();
             log::info!(peer = %peer_addr_for_log, "gRPC connection established, waiting for streams");
@@ -1063,6 +1108,7 @@ impl Server {
             TransportMode::Tcp => "TCP",
             TransportMode::WebSocket => "WebSocket",
             TransportMode::Grpc => "gRPC",
+            TransportMode::NaiveProxy => "NaiveProxy",
         };
         let tls_enabled = server.tls_acceptor.is_some()
             || server.acme_tls.is_some()
@@ -1318,6 +1364,7 @@ async fn build_server_with_acme(
             ([0_u8; 56], None, Some(vless::parse_uuid(&config.password)?))
         }
         config::InboundProtocol::Shadowsocks => ([0_u8; 56], None, None),
+        config::InboundProtocol::Naiveproxy => ([0_u8; 56], None, None),
     };
     let shadowsocks_cipher = if protocol == config::InboundProtocol::Shadowsocks {
         Some(shadowsocks::Cipher::new(
@@ -1327,6 +1374,17 @@ async fn build_server_with_acme(
                 .ok_or_else(|| anyhow!("Shadowsocks requires shadowsocks_method"))?,
             &config.password,
         )?)
+    } else {
+        None
+    };
+    let naive_credentials = if protocol == config::InboundProtocol::Naiveproxy {
+        Some(naiveproxy::Credentials {
+            username: config
+                .naive_username
+                .clone()
+                .ok_or_else(|| anyhow!("NaiveProxy requires naive_username"))?,
+            password: config.password.clone(),
+        })
     } else {
         None
     };
@@ -1348,7 +1406,10 @@ async fn build_server_with_acme(
     );
     let enable_ws = config.enable_ws;
     let enable_grpc = config.enable_grpc;
-    let transport_mode = if enable_grpc {
+    let enable_naiveproxy = config.enable_naiveproxy;
+    let transport_mode = if enable_naiveproxy {
+        TransportMode::NaiveProxy
+    } else if enable_grpc {
         TransportMode::Grpc
     } else if enable_ws {
         TransportMode::WebSocket
@@ -1382,6 +1443,7 @@ async fn build_server_with_acme(
         vmess_user_id,
         vmess_legacy_authenticator,
         shadowsocks_cipher,
+        naive_credentials,
         transport_mode,
         ws_host: config.ws_host,
         ws_path: config.ws_path,
@@ -1444,7 +1506,9 @@ async fn build_servers_with_runtime(
 }
 
 fn transport_mode_for_config(config: &config::ServerConfig) -> TransportMode {
-    if config.enable_grpc {
+    if config.enable_naiveproxy {
+        TransportMode::NaiveProxy
+    } else if config.enable_grpc {
         TransportMode::Grpc
     } else if config.enable_ws {
         TransportMode::WebSocket
@@ -1765,6 +1829,7 @@ mod tests {
                 transport: config::InboundTransport::Tcp,
                 protocol: config::InboundProtocol::Trojan,
                 password: "test-password".to_string(),
+                username: None,
                 shadowsocks_method: None,
                 vmess_alter_id: 0,
                 unix_path: None,
@@ -1781,6 +1846,7 @@ mod tests {
                 transport: config::InboundTransport::Grpc,
                 protocol: config::InboundProtocol::Trojan,
                 password: "test-password".to_string(),
+                username: None,
                 shadowsocks_method: None,
                 vmess_alter_id: 0,
                 unix_path: None,
@@ -1878,6 +1944,8 @@ mod tests {
             protocol: config::InboundProtocol::Trojan,
             enable_ws: false,
             enable_grpc: false,
+            enable_naiveproxy: false,
+            naive_username: None,
             ws_host: None,
             ws_path: None,
             grpc_service_name: None,
