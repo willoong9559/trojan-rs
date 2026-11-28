@@ -1,0 +1,34 @@
+name: ci
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+            toolchain: nightly
+            components: clippy
+      - run: cargo clippy --all-features
+  test-debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+            toolchain: nightly
+            components: clippy
+      - run: cargo test -v --no-fail-fast --all-features
+  test-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+            toolchain: nightly
+            components: clippy
+      - run: cargo test -v --no-fail-fast --release --all-features

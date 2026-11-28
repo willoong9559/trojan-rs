@@ -318,6 +318,13 @@ impl ServerConfig {
 
         let mut expanded = Vec::new();
         for inbound in &self.inbounds {
+            if inbound.transport == InboundTransport::WebSocket {
+                normalize_required_value(
+                    inbound.ws_host.clone().unwrap_or_default(),
+                    "WebSocket host",
+                )?;
+                normalize_ws_path(Some(inbound.ws_path.clone().unwrap_or_default()))?;
+            }
             if matches!(
                 inbound.protocol,
                 InboundProtocol::Vless | InboundProtocol::Vmess
@@ -821,7 +828,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             shadowsocks_method: None,
             vmess_alter_id: 0,
             unix_path: Some("/run/trojan-rs/trojan.sock".to_string()),
-            ws_host: None,
+            ws_host: Some("localhost".to_string()),
             ws_path: Some("/trojan-uds".to_string()),
             grpc_service_name: None,
             tls: None,
@@ -1111,6 +1118,8 @@ mod tests {
         assert!(config.expand_inbounds().is_ok());
 
         config.inbounds[0].transport = super::InboundTransport::WebSocket;
+        config.inbounds[0].ws_host = Some("example.com".into());
+        config.inbounds[0].ws_path = Some("/ws".into());
         assert!(config.expand_inbounds().is_ok());
 
         config.inbounds[0].transport = super::InboundTransport::Grpc;
@@ -1410,6 +1419,7 @@ mod tests {
                 transport = "websocket"
                 protocol = "trojan"
                 password = "unix-password"
+                ws_host = "localhost"
                 ws_path = "/trojan-uds"
             "#,
         )

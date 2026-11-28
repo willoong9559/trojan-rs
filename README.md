@@ -130,6 +130,7 @@ unix_path = "/run/trojan-rs/trojan.sock"
 transport = "websocket"
 protocol = "trojan"
 password = "uds-strong-password"
+ws_host = "localhost"
 ws_path = "/trojan-uds"
 
 # 7. Shadowsocks TCP（标准 AEAD；也可设为 "none"）
@@ -155,6 +156,8 @@ level = "info"
 ```
 
 `protocol` 必须为 `trojan`、`vless`、`vmess`、`shadowsocks` 或 `naiveproxy`；`transport` 可取：`tcp`、`websocket`、`grpc`。`ws_host`、`ws_path` 只用于 WebSocket；`grpc_service_name` 只用于 gRPC。`unix_path` 为 Unix Domain Socket 路径；它可以与 `listen` 同时配置，但不能用于 REALITY 或 NaiveProxy。
+
+WebSocket 入口必须配置 `ws_host` 和 `ws_path`，请求的 Host 和路径必须分别与其完全一致，包括 Host 的大小写及端口。
 
 ## 热加载配置
 
