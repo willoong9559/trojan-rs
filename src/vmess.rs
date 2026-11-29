@@ -71,6 +71,7 @@ type HmacMd5 = Hmac<Md5>;
 pub enum Command {
     Tcp,
     Udp,
+    Mux,
 }
 
 #[derive(Debug)]
@@ -511,29 +512,32 @@ where
     let command = match header[37] {
         1 => Command::Tcp,
         2 => Command::Udp,
+        3 => Command::Mux,
         command => return Err(anyhow!("unsupported VMess command {command}")),
     };
 
-    let mut address_prefix = [0; 3];
-    stream.read_exact(&mut address_prefix).await?;
-    cfb.decrypt(&mut address_prefix);
-    header.extend_from_slice(&address_prefix);
-    let address_remaining = match address_prefix[2] {
-        1 => 4,
-        2 => {
-            let mut length = [0; 1];
-            stream.read_exact(&mut length).await?;
-            cfb.decrypt(&mut length);
-            header.extend_from_slice(&length);
-            usize::from(length[0])
-        }
-        3 => 16,
-        kind => return Err(anyhow!("unsupported VMess address type {kind}")),
-    };
-    let mut address = vec![0; address_remaining];
-    stream.read_exact(&mut address).await?;
-    cfb.decrypt(&mut address);
-    header.extend_from_slice(&address);
+    if command != Command::Mux {
+        let mut address_prefix = [0; 3];
+        stream.read_exact(&mut address_prefix).await?;
+        cfb.decrypt(&mut address_prefix);
+        header.extend_from_slice(&address_prefix);
+        let address_remaining = match address_prefix[2] {
+            1 => 4,
+            2 => {
+                let mut length = [0; 1];
+                stream.read_exact(&mut length).await?;
+                cfb.decrypt(&mut length);
+                header.extend_from_slice(&length);
+                usize::from(length[0])
+            }
+            3 => 16,
+            kind => return Err(anyhow!("unsupported VMess address type {kind}")),
+        };
+        let mut address = vec![0; address_remaining];
+        stream.read_exact(&mut address).await?;
+        cfb.decrypt(&mut address);
+        header.extend_from_slice(&address);
+    }
 
     let mut trailer = vec![0; padding_len + 4];
     stream.read_exact(&mut trailer).await?;
@@ -541,7 +545,11 @@ where
     header.extend_from_slice(&trailer);
 
     let mut cursor = 38;
-    let addr = decode_address(&header, &mut cursor)?;
+    let addr = if command == Command::Mux {
+        socks5::Address::Domain("v1.mux.cool".to_string(), 0)
+    } else {
+        decode_address(&header, &mut cursor)?
+    };
     let checksum_offset = cursor
         .checked_add(padding_len)
         .ok_or_else(|| anyhow!("invalid legacy VMess header padding"))?;
@@ -651,10 +659,15 @@ where
     let command = match header[37] {
         1 => Command::Tcp,
         2 => Command::Udp,
+        3 => Command::Mux,
         command => return Err(anyhow!("unsupported VMess command {command}")),
     };
     let mut cursor = 38;
-    let addr = decode_address(&header, &mut cursor)?;
+    let addr = if command == Command::Mux {
+        socks5::Address::Domain("v1.mux.cool".to_string(), 0)
+    } else {
+        decode_address(&header, &mut cursor)?
+    };
     let checksum_offset = cursor
         .checked_add(padding_len)
         .ok_or_else(|| anyhow!("invalid VMess header padding"))?;
@@ -1096,6 +1109,7 @@ mod tests {
         request_iv: [u8; 16],
         request_key: [u8; 16],
         response_auth: u8,
+        mux: bool,
     ) -> Vec<u8> {
         let mut selected_id = user_id;
         for _ in 0..alter_id {
@@ -1110,10 +1124,12 @@ mod tests {
         header.push(OPTION_CHUNK_STREAM);
         header.push(SECURITY_AES_128_GCM);
         header.push(0);
-        header.push(1);
-        header.extend_from_slice(&443u16.to_be_bytes());
-        header.push(1);
-        header.extend_from_slice(&[127, 0, 0, 1]);
+        header.push(if mux { 3 } else { 1 });
+        if !mux {
+            header.extend_from_slice(&443u16.to_be_bytes());
+            header.push(1);
+            header.extend_from_slice(&[127, 0, 0, 1]);
+        }
         header.extend_from_slice(&fnv1a(&header).to_be_bytes());
 
         let command_key = command_key(&user_id);
@@ -1198,6 +1214,7 @@ mod tests {
             request_iv,
             request_key,
             response_auth,
+            false,
         );
         let authenticator = LegacyAuthenticator::new(user_id, 1);
         let (mut client, server) = tokio::io::duplex(4096);
@@ -1216,5 +1233,21 @@ mod tests {
         let response_iv: [u8; 16] = Md5::digest(request_iv).into();
         AesCfb128::new(&response_key, &response_iv).decrypt(&mut response);
         assert_eq!(response, [response_auth, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn legacy_mux_header_has_no_address() {
+        let user_id = *b"0123456789abcdef";
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let request = legacy_request(user_id, 1, timestamp, [1; 16], [2; 16], 7, true);
+        let authenticator = LegacyAuthenticator::new(user_id, 1);
+        let (mut client, server) = tokio::io::duplex(4096);
+        client.write_all(&request).await.unwrap();
+        let accepted = accept(server, user_id, Some(&authenticator)).await.unwrap();
+        assert_eq!(accepted.request.command, Command::Mux);
+        assert_eq!(accepted.request.addr.to_key(), "v1.mux.cool:0");
     }
 }

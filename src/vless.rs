@@ -6,11 +6,13 @@ use crate::socks5;
 pub const VERSION: u8 = 0;
 pub const COMMAND_TCP: u8 = 0x01;
 pub const COMMAND_UDP: u8 = 0x02;
+pub const COMMAND_MUX: u8 = 0x03;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Tcp,
     Udp,
+    Mux,
 }
 
 #[derive(Debug)]
@@ -47,9 +49,22 @@ impl Request {
         let command = match buf[cursor] {
             COMMAND_TCP => Command::Tcp,
             COMMAND_UDP => Command::Udp,
+            COMMAND_MUX => Command::Mux,
             command => return Err(anyhow!("unsupported VLESS command {command}")),
         };
         cursor += 1;
+        if command == Command::Mux {
+            return Ok(Some((
+                Self {
+                    version: VERSION,
+                    user_id,
+                    command,
+                    addr: socks5::Address::Domain("v1.mux.cool".to_string(), 0),
+                    payload: Bytes::copy_from_slice(&buf[cursor..]),
+                },
+                cursor,
+            )));
+        }
         if buf.len() < cursor + 3 {
             return Ok(None);
         }
@@ -176,5 +191,16 @@ mod tests {
         request.extend_from_slice(&[0; 16]);
         request.extend_from_slice(&[1, 0, COMMAND_TCP]);
         assert!(Request::decode(&request).is_err());
+    }
+
+    #[test]
+    fn parses_mux_without_address_and_preserves_payload() {
+        let mut request = vec![0];
+        request.extend_from_slice(&[9; 16]);
+        request.extend_from_slice(&[0, super::COMMAND_MUX, 0, 4, 0, 1]);
+        let (decoded, consumed) = Request::decode(&request).unwrap().unwrap();
+        assert_eq!(decoded.command, Command::Mux);
+        assert_eq!(decoded.payload.as_ref(), &[0, 4, 0, 1]);
+        assert_eq!(consumed, 19);
     }
 }

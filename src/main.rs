@@ -3,8 +3,10 @@ mod config;
 mod error;
 mod grpc;
 mod logger;
+mod mux;
 mod naiveproxy;
 mod outbound;
+mod packetaddr;
 mod reality;
 mod relay;
 mod shadowsocks;
@@ -548,6 +550,10 @@ where
     .await
 }
 
+fn is_packetaddr(addr: &socks5::Address, magic: &str) -> bool {
+    matches!(addr, socks5::Address::Domain(host, 0) if host.eq_ignore_ascii_case(magic))
+}
+
 async fn process_vmess<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     server: Arc<Server>,
     stream: S,
@@ -564,6 +570,9 @@ async fn process_vmess<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     .await?;
     log::authentication(&peer_addr, true);
     match accepted.request.command {
+        vmess::Command::Tcp if is_packetaddr(&accepted.request.addr, packetaddr::STREAM_MAGIC) => {
+            packetaddr::handle_stream(accepted.stream, Bytes::new(), peer_addr).await
+        }
         vmess::Command::Tcp => {
             handle_connect(
                 &mut accepted.stream,
@@ -573,9 +582,13 @@ async fn process_vmess<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             )
             .await
         }
+        vmess::Command::Udp if is_packetaddr(&accepted.request.addr, packetaddr::PACKET_MAGIC) => {
+            packetaddr::handle_vmess_udp(accepted.stream, peer_addr).await
+        }
         vmess::Command::Udp => {
             udp::handle_vmess_udp_associate(accepted.stream, accepted.request.addr, peer_addr).await
         }
+        vmess::Command::Mux => mux::handle(accepted.stream, Bytes::new(), peer_addr).await,
     }
 }
 
@@ -621,12 +634,19 @@ async fn process_vless<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     log::authentication(&peer_addr, true);
     stream.write_all(&request.response_header()).await?;
     match request.command {
+        vless::Command::Tcp if is_packetaddr(&request.addr, packetaddr::STREAM_MAGIC) => {
+            packetaddr::handle_stream(stream, request.payload, peer_addr).await
+        }
         vless::Command::Tcp => {
             handle_connect(&mut stream, request.addr, request.payload, peer_addr).await
+        }
+        vless::Command::Udp if is_packetaddr(&request.addr, packetaddr::PACKET_MAGIC) => {
+            packetaddr::handle_stream(stream, request.payload, peer_addr).await
         }
         vless::Command::Udp => {
             udp::handle_vless_udp_associate(stream, request.addr, request.payload, peer_addr).await
         }
+        vless::Command::Mux => mux::handle(stream, request.payload, peer_addr).await,
     }
 }
 
@@ -670,6 +690,9 @@ where
     };
     log::authentication(&peer_addr, true);
     match accepted.request.command {
+        vmess::Command::Tcp if is_packetaddr(&accepted.request.addr, packetaddr::STREAM_MAGIC) => {
+            packetaddr::handle_stream(accepted.stream, Bytes::new(), peer_addr).await
+        }
         vmess::Command::Tcp => {
             let mut stream = accepted.stream;
             let result = handle_connect(
@@ -681,9 +704,13 @@ where
             .await;
             finish_grpc_stream(&mut stream, result, &peer_addr).await
         }
+        vmess::Command::Udp if is_packetaddr(&accepted.request.addr, packetaddr::PACKET_MAGIC) => {
+            packetaddr::handle_vmess_udp(accepted.stream, peer_addr).await
+        }
         vmess::Command::Udp => {
             udp::handle_vmess_udp_associate(accepted.stream, accepted.request.addr, peer_addr).await
         }
+        vmess::Command::Mux => mux::handle(accepted.stream, Bytes::new(), peer_addr).await,
     }
 }
 
@@ -749,6 +776,9 @@ where
     log::authentication(&peer_addr, true);
     stream.write_all(&request.response_header()).await?;
     match request.command {
+        vless::Command::Tcp if is_packetaddr(&request.addr, packetaddr::STREAM_MAGIC) => {
+            packetaddr::handle_stream(stream, request.payload, peer_addr).await
+        }
         vless::Command::Tcp => {
             let result = handle_connect(
                 &mut stream,
@@ -759,9 +789,13 @@ where
             .await;
             finish_grpc_stream(&mut stream, result, &peer_addr).await
         }
+        vless::Command::Udp if is_packetaddr(&request.addr, packetaddr::PACKET_MAGIC) => {
+            packetaddr::handle_stream(stream, request.payload, peer_addr).await
+        }
         vless::Command::Udp => {
             udp::handle_vless_udp_associate(stream, request.addr, request.payload, peer_addr).await
         }
+        vless::Command::Mux => mux::handle(stream, request.payload, peer_addr).await,
     }
 }
 
