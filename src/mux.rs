@@ -151,6 +151,20 @@ pub async fn handle<S>(stream: S, initial: Bytes, peer: String) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    handle_inner(stream, initial, peer, false).await
+}
+
+pub async fn handle_vision<S>(stream: S, initial: Bytes, peer: String) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    handle_inner(stream, initial, peer, true).await
+}
+
+async fn handle_inner<S>(stream: S, initial: Bytes, peer: String, udp_only: bool) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (read, mut write) = tokio::io::split(stream);
     let mut read = std::io::Cursor::new(initial).chain(read);
     let (events_tx, mut events) = mpsc::channel::<Event>(64);
@@ -196,6 +210,10 @@ where
                             continue;
                         }
                         let (network, target) = frame.target.ok_or_else(|| anyhow!("mux target missing"))?;
+                        if udp_only && network != 2 {
+                            out_tx.try_send(output(frame.id, 3, true, None)).map_err(|_| anyhow!("mux output queue full"))?;
+                            continue;
+                        }
                         let (tx, rx) = mpsc::channel(32);
                         if let Some(data) = frame.data { tx.try_send((data, None))?; }
                         generation = generation.wrapping_add(1);

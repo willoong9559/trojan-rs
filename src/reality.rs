@@ -37,6 +37,8 @@ use tokio::{
 };
 
 use crate::config::RealitySettings;
+use crate::record_io::RecordIo;
+use crate::vision::VisionSwitch;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const TARGET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,7 +111,7 @@ impl RealityAcceptor {
         })
     }
 
-    pub async fn accept(&self, mut client: TcpStream) -> Result<Accepted> {
+    pub async fn accept(&self, mut client: TcpStream, limit_records: bool) -> Result<Accepted> {
         let hello = timeout(HANDSHAKE_TIMEOUT, read_client_hello(&mut client))
             .await
             .context("REALITY ClientHello timeout")??;
@@ -129,7 +131,7 @@ impl RealityAcceptor {
         let records = timeout(TARGET_TIMEOUT, read_target_flight(&mut target))
             .await
             .context("REALITY cover TLS response timeout")??;
-        let stream = build_stream(&self.config, &hello, &records, auth, client)?;
+        let stream = build_stream(&self.config, &hello, &records, auth, client, limit_records)?;
         Ok(Accepted::Reality(stream))
     }
 }
@@ -346,6 +348,7 @@ fn build_stream(
     target: &[Bytes],
     auth: [u8; 32],
     io: TcpStream,
+    limit_records: bool,
 ) -> Result<RealityTlsStream> {
     let lengths: Vec<usize> = if target.len() == 3 {
         vec![target[2].len()]
@@ -384,10 +387,12 @@ fn build_stream(
     }
     verify_flight(&wire, target)?;
     Ok(RealityTlsStream {
-        io,
+        io: RecordIo::with_record_limit(io, limit_records),
         session,
         prefix: Bytes::from(wire),
         need_flush: false,
+        direct_read: false,
+        direct_write: false,
     })
 }
 
@@ -564,10 +569,12 @@ fn server_hello_key_share_range(record: &[u8]) -> Result<Range<usize>> {
 }
 
 pub struct RealityTlsStream {
-    io: TcpStream,
+    io: RecordIo<TcpStream>,
     session: rustls::ServerConnection,
     prefix: Bytes,
     need_flush: bool,
+    direct_read: bool,
+    direct_write: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -640,6 +647,9 @@ impl AsyncRead for RealityTlsStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.direct_read {
+            return Pin::new(&mut self.io).poll_read(cx, buf);
+        }
         loop {
             match self.session.reader().fill_buf() {
                 Ok(data) if !data.is_empty() => {
@@ -666,12 +676,52 @@ impl AsyncRead for RealityTlsStream {
         }
     }
 }
+
+impl VisionSwitch for RealityTlsStream {
+    fn poll_switch_direct_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.direct_read {
+            return Poll::Ready(Ok(()));
+        }
+        match self.session.reader().fill_buf() {
+            Ok(data) if !data.is_empty() => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unread REALITY plaintext at Vision direct transition",
+                )))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Poll::Ready(Err(error)),
+        }
+        self.io.enable_direct_read()?;
+        self.direct_read = true;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_switch_direct_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.direct_write {
+            return Poll::Ready(Ok(()));
+        }
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
+        self.direct_write = true;
+        Poll::Ready(Ok(()))
+    }
+}
 impl AsyncWrite for RealityTlsStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.direct_write {
+            return Pin::new(self.io.get_mut()).poll_write(cx, data);
+        }
         match self.as_mut().poll_drain(cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -686,6 +736,9 @@ impl AsyncWrite for RealityTlsStream {
         }
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.direct_write {
+            return Pin::new(self.io.get_mut()).poll_flush(cx);
+        }
         std::task::ready!(self.as_mut().poll_drain(cx))?;
         if self.need_flush {
             match Pin::new(&mut self.io).poll_flush(cx) {
@@ -696,13 +749,16 @@ impl AsyncWrite for RealityTlsStream {
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.direct_write {
+            return Pin::new(self.io.get_mut()).poll_shutdown(cx);
+        }
         self.session.send_close_notify();
         std::task::ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 struct PollReader<'a, 'b> {
-    io: &'a mut TcpStream,
+    io: &'a mut RecordIo<TcpStream>,
     cx: &'a mut TaskContext<'b>,
 }
 impl Read for PollReader<'_, '_> {
@@ -716,7 +772,7 @@ impl Read for PollReader<'_, '_> {
     }
 }
 struct PollWriter<'a, 'b> {
-    io: &'a mut TcpStream,
+    io: &'a mut RecordIo<TcpStream>,
     cx: &'a mut TaskContext<'b>,
 }
 impl Write for PollWriter<'_, '_> {
@@ -735,6 +791,7 @@ impl Write for PollWriter<'_, '_> {
 mod tests {
     use super::{
         decode_key, generate_keypair, rustls, verify_flight, RealityTlsStream, ReceiveStatus,
+        RecordIo,
     };
     use aws_lc_rs::agreement;
     use base64::Engine as _;
@@ -793,10 +850,12 @@ mod tests {
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
         let mut stream = RealityTlsStream {
-            io: server_socket,
+            io: RecordIo::new(server_socket),
             session: rustls::ServerConnection::new(Arc::new(config)).unwrap(),
             prefix: Bytes::new(),
             need_flush: false,
+            direct_read: false,
+            direct_write: false,
         };
 
         let status = poll_fn(|cx| Pin::new(&mut stream).poll_receive(cx))

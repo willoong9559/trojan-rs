@@ -175,6 +175,19 @@ NaiveProxy 只需设置 `protocol = "naiveproxy"`，其 HTTP/2 CONNECT 载体由
 
 VLESS 支持 TCP 与标准 UDP。VLESS UDP 使用请求头中的单一目标地址和 `u16` 长度分包。
 
+VLESS 原生 TCP 入口可显式设置 `flow = "xtls-rprx-vision"` 并使用 TLS 1.3、ACME 或 REALITY。客户端必须使用相同的 flow；不设置 flow 的入口接受普通 VLESS 客户端。Vision UDP 使用 Mux/XUDP，不能使用原生 VLESS UDP 命令。
+
+```toml
+[[inbounds]]
+tag = "vless-vision"
+listen = ["0.0.0.0:11443", "[::]:11443"]
+protocol = "vless"
+transport = "tcp"
+flow = "xtls-rprx-vision"
+password = "01234567-89ab-cdef-0123-456789abcdef"
+tls = { cert = "/etc/trojan-rs/cert.pem", key = "/etc/trojan-rs/key.pem" }
+```
+
 VLESS 和 VMess 支持 Mux.Cool 复用 TCP 与 UDP 子连接，每条 Mux 主连接最多 128 个子连接。XUDP 支持在同一会话内切换 UDP 目标并携带响应源地址；暂不支持通过 GlobalID 在主连接重建后复用原有 UDP 端口。也支持 V2Fly 的 packetaddr Stream 和 Packet 编码。
 
 VMess 默认支持 Xray 的 AEAD（`alterId = 0`）认证方式；为兼容旧版非 AEAD 客户端，可在 VMess 入口设置 `vmess_alter_id`（1–256）。设置为非零值后，该入口仍会接受 AEAD 新客户端，同时也接受 `alterId` 相同的旧客户端。两种方式均使用 `aes-128-gcm` 或 `chacha20-poly1305` 数据加密，可与 TCP、WebSocket、gRPC、TLS 或 REALITY 组合。VMess UDP 使用请求头中的单一目标地址和每个 VMess 数据分块一个 UDP 包。

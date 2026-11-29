@@ -72,6 +72,9 @@ pub struct InboundSettings {
     pub transport: InboundTransport,
     pub protocol: InboundProtocol,
     pub password: String,
+    /// Optional VLESS flow control, currently `xtls-rprx-vision`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
     /// HTTP Basic user name required by `protocol = "naiveproxy"`.
     #[serde(default)]
     pub username: Option<String>,
@@ -113,6 +116,9 @@ pub struct ServerConfig {
 
     #[arg(skip)]
     pub protocol: InboundProtocol,
+
+    #[arg(skip)]
+    pub enable_vision: bool,
 
     #[arg(skip)]
     pub enable_ws: bool,
@@ -318,6 +324,20 @@ impl ServerConfig {
 
         let mut expanded = Vec::new();
         for inbound in &self.inbounds {
+            if let Some(flow) = &inbound.flow {
+                if flow != "xtls-rprx-vision" {
+                    return Err(anyhow!("unsupported inbound flow {flow:?}"));
+                }
+                if inbound.protocol != InboundProtocol::Vless {
+                    return Err(anyhow!("flow is only supported for VLESS"));
+                }
+                if inbound.transport != InboundTransport::Tcp || inbound.unix_path.is_some() {
+                    return Err(anyhow!("Vision requires a native TCP listener"));
+                }
+                if inbound.tls.is_none() && !inbound.acme && inbound.reality.is_none() {
+                    return Err(anyhow!("Vision requires TLS, ACME, or REALITY"));
+                }
+            }
             if inbound.transport == InboundTransport::WebSocket {
                 normalize_required_value(
                     inbound.ws_host.clone().unwrap_or_default(),
@@ -422,6 +442,7 @@ impl ServerConfig {
                     normalize_grpc_service_name(inbound.grpc_service_name.clone())?;
                 config.password = inbound.password.trim().to_string();
                 config.protocol = inbound.protocol;
+                config.enable_vision = inbound.flow.is_some();
                 config.vmess_alter_id = inbound.vmess_alter_id;
                 config.shadowsocks_method = inbound.shadowsocks_method.clone();
                 config.use_acme = inbound.acme;
@@ -478,6 +499,7 @@ impl ServerConfig {
                     normalize_grpc_service_name(inbound.grpc_service_name.clone())?;
                 config.password = inbound.password.trim().to_string();
                 config.protocol = inbound.protocol;
+                config.enable_vision = inbound.flow.is_some();
                 config.vmess_alter_id = inbound.vmess_alter_id;
                 config.shadowsocks_method = inbound.shadowsocks_method.clone();
                 config.use_acme = inbound.acme;
@@ -756,6 +778,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::Tcp,
             protocol: InboundProtocol::Trojan,
             password: "your_password_here".to_string(),
+            flow: None,
             username: None,
             shadowsocks_method: None,
             vmess_alter_id: 0,
@@ -773,6 +796,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::WebSocket,
             protocol: InboundProtocol::Trojan,
             password: "your_password_here".to_string(),
+            flow: None,
             username: None,
             shadowsocks_method: None,
             vmess_alter_id: 0,
@@ -790,6 +814,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::Grpc,
             protocol: InboundProtocol::Trojan,
             password: "your_password_here".to_string(),
+            flow: None,
             username: None,
             shadowsocks_method: None,
             vmess_alter_id: 0,
@@ -807,6 +832,25 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::Tcp,
             protocol: InboundProtocol::Vmess,
             password: "01234567-89ab-cdef-0123-456789abcdef".to_string(),
+            flow: None,
+            username: None,
+            shadowsocks_method: None,
+            vmess_alter_id: 0,
+            unix_path: None,
+            ws_host: None,
+            ws_path: None,
+            grpc_service_name: None,
+            tls: tls(),
+            acme: false,
+            reality: None,
+        },
+        InboundSettings {
+            tag: Some("vless-vision".to_string()),
+            listen: vec!["0.0.0.0:11443".to_string(), "[::]:11443".to_string()],
+            transport: InboundTransport::Tcp,
+            protocol: InboundProtocol::Vless,
+            password: "01234567-89ab-cdef-0123-456789abcdef".to_string(),
+            flow: Some("xtls-rprx-vision".to_string()),
             username: None,
             shadowsocks_method: None,
             vmess_alter_id: 0,
@@ -824,6 +868,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::WebSocket,
             protocol: InboundProtocol::Trojan,
             password: "your_password_here".to_string(),
+            flow: None,
             username: None,
             shadowsocks_method: None,
             vmess_alter_id: 0,
@@ -841,6 +886,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::Tcp,
             protocol: InboundProtocol::Shadowsocks,
             password: "your_password_here".to_string(),
+            flow: None,
             username: None,
             shadowsocks_method: Some("chacha20-ietf-poly1305".to_string()),
             vmess_alter_id: 0,
@@ -858,6 +904,7 @@ fn example_inbounds() -> Vec<InboundSettings> {
             transport: InboundTransport::Tcp,
             protocol: InboundProtocol::Naiveproxy,
             password: "your_password_here".to_string(),
+            flow: None,
             username: Some("proxy-user".to_string()),
             shadowsocks_method: None,
             vmess_alter_id: 0,
@@ -924,6 +971,7 @@ impl TomlConfig {
             port: String::new(),
             password: String::new(),
             protocol: InboundProtocol::Trojan,
+            enable_vision: false,
             enable_ws: false,
             enable_grpc: false,
             enable_naiveproxy: false,
@@ -1106,6 +1154,35 @@ mod tests {
 
         config.inbounds[0].vmess_alter_id = crate::vmess::MAX_LEGACY_ALTER_ID + 1;
         assert!(config.expand_inbounds().is_err());
+    }
+
+    #[test]
+    fn vision_flow_requires_vless_native_tcp_and_security() {
+        let mut config = test_config();
+        let inbound = &mut config.inbounds[0];
+        inbound.protocol = super::InboundProtocol::Vless;
+        inbound.password = "01234567-89ab-cdef-0123-456789abcdef".to_string();
+        inbound.flow = Some("xtls-rprx-vision".to_string());
+        assert!(config.expand_inbounds().is_err());
+        config.inbounds[0].tls = Some(super::TlsSettings {
+            cert: "cert.pem".into(),
+            key: "key.pem".into(),
+            cert_chain: Vec::new(),
+        });
+        assert!(config.expand_inbounds().unwrap()[0].enable_vision);
+        config.inbounds[0].transport = super::InboundTransport::Grpc;
+        assert!(config.expand_inbounds().is_err());
+        config.inbounds[0].transport = super::InboundTransport::Tcp;
+        config.inbounds[0].unix_path = Some("/tmp/vision.sock".into());
+        assert!(config.expand_inbounds().is_err());
+        config.inbounds[0].unix_path = None;
+        config.inbounds[0].protocol = super::InboundProtocol::Trojan;
+        assert!(config.expand_inbounds().is_err());
+        config.inbounds[0].protocol = super::InboundProtocol::Vless;
+        config.inbounds[0].flow = Some("unrecognized".into());
+        assert!(config.expand_inbounds().is_err());
+        config.inbounds[0].flow = None;
+        assert!(!config.expand_inbounds().unwrap()[0].enable_vision);
     }
 
     #[test]

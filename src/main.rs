@@ -8,12 +8,18 @@ mod naiveproxy;
 mod outbound;
 mod packetaddr;
 mod reality;
+#[allow(dead_code)]
+mod record_io;
 mod relay;
 mod shadowsocks;
 mod socks5;
 mod tls;
 mod udp;
 mod utils;
+#[allow(dead_code)]
+mod vision;
+#[allow(dead_code)]
+mod vision_tls;
 mod vless;
 mod vmess;
 mod ws;
@@ -185,6 +191,7 @@ pub struct Server {
     pub listener: Option<Listener>,
     pub password: [u8; 56],
     pub protocol: config::InboundProtocol,
+    pub enable_vision: bool,
     pub vless_user_id: Option<[u8; 16]>,
     pub vmess_user_id: Option<[u8; 16]>,
     pub vmess_legacy_authenticator: Option<Arc<vmess::LegacyAuthenticator>>,
@@ -632,6 +639,72 @@ async fn process_vless<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 
     log::authentication(&peer_addr, true);
+    if request.flow == vless::Flow::Vision {
+        return Err(anyhow!("VLESS Vision is not enabled for this inbound"));
+    }
+    stream.write_all(&request.response_header()).await?;
+    match request.command {
+        vless::Command::Tcp if is_packetaddr(&request.addr, packetaddr::STREAM_MAGIC) => {
+            packetaddr::handle_stream(stream, request.payload, peer_addr).await
+        }
+        vless::Command::Tcp => {
+            handle_connect(&mut stream, request.addr, request.payload, peer_addr).await
+        }
+        vless::Command::Udp if is_packetaddr(&request.addr, packetaddr::PACKET_MAGIC) => {
+            packetaddr::handle_stream(stream, request.payload, peer_addr).await
+        }
+        vless::Command::Udp => {
+            udp::handle_vless_udp_associate(stream, request.addr, request.payload, peer_addr).await
+        }
+        vless::Command::Mux => mux::handle(stream, request.payload, peer_addr).await,
+    }
+}
+
+/// Handles native VLESS over a TLS transport capable of switching its read
+/// side to the underlying connection after Vision's direct marker.
+async fn process_vless_vision<S>(
+    server: Arc<Server>,
+    mut stream: S,
+    peer_addr: String,
+    tls13: bool,
+) -> Result<()>
+where
+    S: vision::VisionSwitch + AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let request = read_vless_request(&mut stream).await?;
+    let user_id = server
+        .vless_user_id
+        .ok_or_else(|| anyhow!("VLESS inbound has no configured UUID"))?;
+    if request.user_id != user_id {
+        log_incorrect_credential(server.protocol, server.transport_mode, &peer_addr);
+        return Err(anyhow!("Incorrect VLESS UUID"));
+    }
+    log::authentication(&peer_addr, true);
+
+    if request.flow != vless::Flow::Vision {
+        return Err(anyhow!("VLESS inbound requires xtls-rprx-vision flow"));
+    }
+    if request.flow == vless::Flow::Vision {
+        if !tls13 {
+            return Err(anyhow!("VLESS Vision requires TLS 1.3"));
+        }
+        if request.command == vless::Command::Udp {
+            return Err(anyhow!("VLESS Vision does not support native UDP"));
+        }
+        stream.write_all(&request.response_header()).await?;
+        let mut stream = vision::VisionStream::new(stream, user_id, request.payload);
+        return match request.command {
+            vless::Command::Tcp if is_packetaddr(&request.addr, packetaddr::STREAM_MAGIC) => {
+                packetaddr::handle_stream(stream, Bytes::new(), peer_addr).await
+            }
+            vless::Command::Tcp => {
+                handle_connect(&mut stream, request.addr, Bytes::new(), peer_addr).await
+            }
+            vless::Command::Mux => mux::handle_vision(stream, Bytes::new(), peer_addr).await,
+            vless::Command::Udp => unreachable!(),
+        };
+    }
+
     stream.write_all(&request.response_header()).await?;
     match request.command {
         vless::Command::Tcp if is_packetaddr(&request.addr, packetaddr::STREAM_MAGIC) => {
@@ -774,6 +847,14 @@ where
     }
 
     log::authentication(&peer_addr, true);
+    if request.flow == vless::Flow::Vision {
+        return finish_grpc_stream(
+            &mut stream,
+            Err(anyhow!("VLESS Vision is not enabled for this inbound")),
+            &peer_addr,
+        )
+        .await;
+    }
     stream.write_all(&request.response_header()).await?;
     match request.command {
         vless::Command::Tcp if is_packetaddr(&request.addr, packetaddr::STREAM_MAGIC) => {
@@ -1218,18 +1299,32 @@ impl Server {
                                 };
                                 tokio::time::timeout(
                                     tokio::time::Duration::from_secs(30),
-                                    reality_acceptor.accept(match stream {
-                                        ConnectionStream::Tcp(stream) => stream,
-                                        #[cfg(unix)]
-                                        ConnectionStream::Unix(_) => return,
-                                    }),
+                                    reality_acceptor.accept(
+                                        match stream {
+                                            ConnectionStream::Tcp(stream) => stream,
+                                            #[cfg(unix)]
+                                            ConnectionStream::Unix(_) => return,
+                                        },
+                                        server_clone.enable_vision,
+                                    ),
                                 )
                                 .await
                             };
                             match handshake_result {
                                 Ok(Ok(reality::Accepted::Reality(stream))) => {
                                     log::info!(peer = %peer_addr, "REALITY handshake successful");
-                                    accept_connection(server_clone, stream, peer_addr.clone()).await
+                                    if server_clone.enable_vision {
+                                        process_vless_vision(
+                                            server_clone,
+                                            stream,
+                                            peer_addr.clone(),
+                                            true,
+                                        )
+                                        .await
+                                    } else {
+                                        accept_connection(server_clone, stream, peer_addr.clone())
+                                            .await
+                                    }
                                 }
                                 Ok(Ok(reality::Accepted::Fallback(mut client, mut target))) => {
                                     log::debug!(peer = %peer_addr, "REALITY client was forwarded to cover destination");
@@ -1258,7 +1353,10 @@ impl Server {
                                 };
                                 tokio::time::timeout(
                                     tokio::time::Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
-                                    tls_acceptor.accept(stream),
+                                    tls_acceptor.accept(record_io::RecordIo::with_record_limit(
+                                        stream,
+                                        server_clone.enable_vision,
+                                    )),
                                 )
                                 .await
                             };
@@ -1266,8 +1364,24 @@ impl Server {
                             match handshake_result {
                                 Ok(Ok(tls_stream)) => {
                                     log::info!(peer = %peer_addr, "TLS handshake successful");
-                                    accept_connection(server_clone, tls_stream, peer_addr.clone())
+                                    if server_clone.enable_vision {
+                                        let tls13 = tls_stream.get_ref().1.protocol_version()
+                                            == Some(rustls::ProtocolVersion::TLSv1_3);
+                                        process_vless_vision(
+                                            server_clone,
+                                            vision_tls::VisionTlsStream::new(tls_stream),
+                                            peer_addr.clone(),
+                                            tls13,
+                                        )
                                         .await
+                                    } else {
+                                        accept_connection(
+                                            server_clone,
+                                            tls_stream,
+                                            peer_addr.clone(),
+                                        )
+                                        .await
+                                    }
                                 }
                                 Ok(Err(e)) => {
                                     log::error!(peer = %peer_addr, error = %e, "TLS handshake failed");
@@ -1293,14 +1407,35 @@ impl Server {
                                         return;
                                     }
                                 };
-                                acme_tls.accept(stream).await
+                                acme_tls
+                                    .accept(record_io::RecordIo::with_record_limit(
+                                        stream,
+                                        server_clone.enable_vision,
+                                    ))
+                                    .await
                             };
 
                             match handshake_result {
                                 Ok(Some(tls_stream)) => {
                                     log::info!(peer = %peer_addr, "ACME TLS handshake successful");
-                                    accept_connection(server_clone, tls_stream, peer_addr.clone())
+                                    if server_clone.enable_vision {
+                                        let tls13 = tls_stream.get_ref().1.protocol_version()
+                                            == Some(rustls::ProtocolVersion::TLSv1_3);
+                                        process_vless_vision(
+                                            server_clone,
+                                            vision_tls::VisionTlsStream::new(tls_stream),
+                                            peer_addr.clone(),
+                                            tls13,
+                                        )
                                         .await
+                                    } else {
+                                        accept_connection(
+                                            server_clone,
+                                            tls_stream,
+                                            peer_addr.clone(),
+                                        )
+                                        .await
+                                    }
                                 }
                                 Ok(None) => {
                                     log::info!(peer = %peer_addr, "ACME TLS-ALPN-01 validation completed");
@@ -1473,6 +1608,7 @@ async fn build_server_with_acme(
         listener: Some(listener),
         password,
         protocol,
+        enable_vision: config.enable_vision,
         vless_user_id,
         vmess_user_id,
         vmess_legacy_authenticator,
@@ -1863,6 +1999,7 @@ mod tests {
                 transport: config::InboundTransport::Tcp,
                 protocol: config::InboundProtocol::Trojan,
                 password: "test-password".to_string(),
+                flow: None,
                 username: None,
                 shadowsocks_method: None,
                 vmess_alter_id: 0,
@@ -1880,6 +2017,7 @@ mod tests {
                 transport: config::InboundTransport::Grpc,
                 protocol: config::InboundProtocol::Trojan,
                 password: "test-password".to_string(),
+                flow: None,
                 username: None,
                 shadowsocks_method: None,
                 vmess_alter_id: 0,
@@ -1979,6 +2117,7 @@ mod tests {
             enable_ws: false,
             enable_grpc: false,
             enable_naiveproxy: false,
+            enable_vision: false,
             naive_username: None,
             ws_host: None,
             ws_path: None,

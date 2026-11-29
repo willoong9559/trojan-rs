@@ -9,6 +9,12 @@ pub const COMMAND_UDP: u8 = 0x02;
 pub const COMMAND_MUX: u8 = 0x03;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    None,
+    Vision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Tcp,
     Udp,
@@ -20,6 +26,7 @@ pub struct Request {
     pub version: u8,
     pub user_id: [u8; 16],
     pub command: Command,
+    pub flow: Flow,
     pub addr: socks5::Address,
     pub payload: Bytes,
 }
@@ -41,9 +48,7 @@ impl Request {
         if buf.len() < cursor + addons_len + 1 {
             return Ok(None);
         }
-        if addons_len != 0 {
-            return Err(anyhow!("VLESS addons and Flow are not supported"));
-        }
+        let flow = decode_addons(&buf[cursor..cursor + addons_len])?;
         cursor += addons_len;
 
         let command = match buf[cursor] {
@@ -59,6 +64,7 @@ impl Request {
                     version: VERSION,
                     user_id,
                     command,
+                    flow,
                     addr: socks5::Address::Domain("v1.mux.cool".to_string(), 0),
                     payload: Bytes::copy_from_slice(&buf[cursor..]),
                 },
@@ -119,6 +125,7 @@ impl Request {
                 version: VERSION,
                 user_id,
                 command,
+                flow,
                 addr,
                 payload: Bytes::copy_from_slice(&buf[cursor..]),
             },
@@ -129,6 +136,71 @@ impl Request {
     pub fn response_header(&self) -> [u8; 2] {
         [self.version, 0]
     }
+}
+
+// Addons are a protobuf message: Flow is string field 1, Seed bytes field 2.
+// Unknown fields are skipped for protobuf forward compatibility.
+fn decode_addons(mut bytes: &[u8]) -> Result<Flow> {
+    let mut flow = Flow::None;
+    while !bytes.is_empty() {
+        let tag = read_varint(&mut bytes)?;
+        if tag >> 3 == 0 {
+            return Err(anyhow!("invalid VLESS addon field"));
+        }
+        let wire = tag & 7;
+        if tag >> 3 == 1 && wire != 2 {
+            return Err(anyhow!("invalid VLESS flow field"));
+        }
+        match wire {
+            0 => {
+                read_varint(&mut bytes)?;
+            }
+            1 => {
+                take_addon(&mut bytes, 8)?;
+            }
+            2 => {
+                let len = usize::try_from(read_varint(&mut bytes)?)
+                    .map_err(|_| anyhow!("invalid VLESS addon length"))?;
+                let value = take_addon(&mut bytes, len)?;
+                if tag >> 3 == 1 {
+                    flow = match value {
+                        b"" => Flow::None,
+                        b"xtls-rprx-vision" => Flow::Vision,
+                        _ => return Err(anyhow!("unsupported VLESS flow")),
+                    };
+                }
+            }
+            5 => {
+                take_addon(&mut bytes, 4)?;
+            }
+            _ => return Err(anyhow!("unsupported VLESS addon wire type")),
+        }
+    }
+    Ok(flow)
+}
+
+fn take_addon<'a>(bytes: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    if bytes.len() < len {
+        return Err(anyhow!("truncated VLESS addon"));
+    }
+    let (value, rest) = bytes.split_at(len);
+    *bytes = rest;
+    Ok(value)
+}
+
+fn read_varint(bytes: &mut &[u8]) -> Result<u64> {
+    let mut value = 0u64;
+    for i in 0..10 {
+        let byte = *take_addon(bytes, 1)?.first().unwrap();
+        if i == 9 && byte > 1 {
+            return Err(anyhow!("invalid VLESS addon varint"));
+        }
+        value |= ((byte & 0x7f) as u64) << (7 * i);
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(anyhow!("invalid VLESS addon varint"))
 }
 
 pub fn parse_uuid(value: &str) -> Result<[u8; 16]> {
@@ -169,7 +241,7 @@ pub fn parse_uuid(value: &str) -> Result<[u8; 16]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_uuid, Command, Request, COMMAND_TCP};
+    use super::{parse_uuid, Command, Flow, Request, COMMAND_TCP};
 
     #[test]
     fn parses_standard_tcp_request() {
@@ -202,5 +274,26 @@ mod tests {
         assert_eq!(decoded.command, Command::Mux);
         assert_eq!(decoded.payload.as_ref(), &[0, 4, 0, 1]);
         assert_eq!(consumed, 19);
+    }
+
+    #[test]
+    fn parses_vision_flow_addon_and_preserves_payload() {
+        let mut request = vec![0];
+        request.extend_from_slice(&[9; 16]);
+        request.extend_from_slice(&[18, 0x0a, 16]);
+        request.extend_from_slice(b"xtls-rprx-vision");
+        request.extend_from_slice(&[COMMAND_TCP, 1, 187, 1, 127, 0, 0, 1]);
+        request.extend_from_slice(b"payload");
+        let (decoded, _) = Request::decode(&request).unwrap().unwrap();
+        assert_eq!(decoded.flow, Flow::Vision);
+        assert_eq!(decoded.payload, "payload");
+    }
+
+    #[test]
+    fn rejects_unknown_flow_and_truncated_protobuf() {
+        assert!(super::decode_addons(&[0x0a, 3, b'b', b'a', b'd']).is_err());
+        assert!(super::decode_addons(&[0x0a, 16, b'x']).is_err());
+        assert!(super::decode_addons(&[0x80]).is_err());
+        assert_eq!(super::decode_addons(&[0x12, 2, 1, 2]).unwrap(), Flow::None);
     }
 }
