@@ -2,27 +2,31 @@
 
 Rust 实现的多协议代理服务端，支持 Trojan、VLESS、VMess、Shadowsocks 和 NaiveProxy。传输方式包括 TCP、WebSocket 和 gRPC，并支持 TLS、REALITY、内置 ACME，以及 VLESS Vision。
 
-## 快速开始
-
-构建程序并生成配置示例：
+## 构建
 
 ```bash
 cargo build --release
-./target/release/trojan-rs --generate-config server.toml
 ```
 
-修改 `server.toml` 中的监听地址、凭据和证书等设置，然后校验并启动：
+针对构建机器的 CPU 优化：
 
 ```bash
-./target/release/trojan-rs --config-file server.toml --check-config
-./target/release/trojan-rs --config-file server.toml
+RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
-生成的配置包含多个示例入口；使用前请删除不需要的入口，并替换示例密码、UUID 和证书路径。
+优化后的程序可能无法在不支持相同 CPU 指令集的机器上运行。
+
+常用命令行参数仅用于选择配置、日志与生成 REALITY 密钥：
+
+```text
+-c, --config-file <FILE>
+--generate-config <FILE>
+--generate-reality-keypair
+--check-config
+--log-level <trace|debug|info|warn|error>
+```
 
 ## 配置示例
-
-以下示例展示不同入口的组合。请根据实际部署保留需要的入口，并替换示例中的域名、凭据和证书路径。
 
 ```toml
 [server]
