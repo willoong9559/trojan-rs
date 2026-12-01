@@ -14,7 +14,7 @@ use super::codec::{encode_grpc_message, parse_grpc_header};
 use super::{GrpcLimits, MAX_FRAME_SIZE};
 
 const INIT_BUF: usize = 16 * 1024;
-// Keep one Hunk well below a peer's initial HTTP/2 connection window.  Some
+// Keep one Hunk well below a peer's initial HTTP/2 connection window. Some
 // gRPC clients only return flow-control credit after a complete Hunk has been
 // decoded; large Hunks from several multiplexed streams can otherwise leave
 // every stream waiting on a partial message.
@@ -160,26 +160,28 @@ impl GrpcH2cTransport {
     }
 
     fn poll_send_current_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let frame_len = match &self.current_frame {
-            Some(frame) => frame.len(),
-            None => return Poll::Ready(Ok(())),
-        };
-
-        if self.current_frame_offset > frame_len {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid send state: frame offset exceeds frame length",
-            )));
-        }
-
         loop {
+            let frame_len = match &self.current_frame {
+                Some(frame) => frame.len(),
+                None => return Poll::Ready(Ok(())),
+            };
+            if self.current_frame_offset > frame_len {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid send state: frame offset exceeds frame length",
+                )));
+            }
             let remaining = frame_len - self.current_frame_offset;
             if remaining == 0 {
                 return Poll::Ready(Ok(()));
             }
 
             let capacity = self.send_stream.capacity();
-            if capacity == 0 {
+            // A gRPC message needs at least seven header bytes and one byte
+            // of payload. Never spend the shared connection window on a
+            // partial message: peers may wait for the entire Hunk before
+            // returning flow-control credit.
+            if capacity < 8 {
                 if self.send_capacity_timed_out(cx) {
                     return Poll::Ready(Err(self.abort_flow_control_wait()));
                 }
@@ -192,37 +194,66 @@ impl GrpcH2cTransport {
                 );
                 self.send_stream
                     .reserve_capacity(remaining.min(MAX_FRAME_SIZE as usize));
-                match self.send_stream.poll_capacity(cx) {
-                    Poll::Ready(Some(Ok(cap))) if cap > 0 => continue,
-                    Poll::Ready(Some(Ok(_))) | Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(Err(e))) => {
-                        self.send_closed = true;
-                        return Poll::Ready(Err(grpc_stream_error(e, "gRPC capacity error")));
-                    }
-                    Poll::Ready(None) => {
-                        self.send_closed = true;
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "gRPC stream closed",
-                        )));
+                loop {
+                    match self.send_stream.poll_capacity(cx) {
+                        Poll::Ready(Some(Ok(cap))) if cap >= 8 => break,
+                        Poll::Ready(Some(Ok(_))) => continue,
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Some(Err(e))) => {
+                            self.send_closed = true;
+                            return Poll::Ready(Err(grpc_stream_error(e, "gRPC capacity error")));
+                        }
+                        Poll::Ready(None) => {
+                            self.send_closed = true;
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "gRPC stream closed",
+                            )));
+                        }
                     }
                 }
+                continue;
             }
 
             self.clear_send_capacity_deadline();
 
-            let send_size = remaining.min(capacity);
-            let chunk = self
+            if self.current_frame_offset != 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "partial gRPC message send state",
+                )));
+            }
+            let frame = self
                 .current_frame
                 .as_ref()
-                .expect("current frame remains set while sending")
-                .slice(self.current_frame_offset..self.current_frame_offset + send_size);
+                .expect("current frame remains set while sending");
+            let (chunk, remainder, extra_header) = if frame_len <= capacity {
+                (frame.clone(), None, 0)
+            } else {
+                let header = parse_grpc_header(frame)?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "incomplete queued gRPC header")
+                })?;
+                // Eight bytes cover the header for payloads up to 16 KiB.
+                let payload_len = (capacity - 8)
+                    .max(1)
+                    .min(header.payload_len)
+                    .min(MAX_OUTBOUND_GRPC_PAYLOAD_BYTES);
+                let start = header.header_len;
+                let prefix = encode_grpc_message(&frame[start..start + payload_len]).freeze();
+                let suffix = encode_grpc_message(&frame[start + payload_len..]).freeze();
+                let extra = prefix.len() + suffix.len() - frame_len;
+                (prefix, Some(suffix), extra)
+            };
+            let send_size = chunk.len();
 
             match self.send_stream.send_data(chunk, false) {
                 Ok(()) => {
-                    self.current_frame_offset += send_size;
+                    self.send_queue_bytes += extra_header;
                     self.send_queue_bytes = self.send_queue_bytes.saturating_sub(send_size);
-                    if self.current_frame_offset >= frame_len {
+                    if let Some(remainder) = remainder {
+                        self.current_frame = Some(remainder);
+                        continue;
+                    } else {
                         return Poll::Ready(Ok(()));
                     }
                 }
@@ -568,6 +599,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outbound_hunks_complete_with_shared_connection_flow_control() {
+        const STREAMS: usize = 128;
+        const PAYLOAD_BYTES: usize = 8 * 1024;
+        let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            GrpcH2cConnection::new(server_io)
+                .await
+                .unwrap()
+                .run(|mut stream| async move {
+                    stream.write_all(&vec![0x5a; PAYLOAD_BYTES]).await?;
+                    stream.shutdown().await?;
+                    Ok(())
+                })
+                .await
+        });
+        let (mut sender, connection) = client::Builder::new()
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        let driver = tokio::spawn(connection);
+        let mut readers = Vec::new();
+        for _ in 0..STREAMS {
+            sender = sender.ready().await.unwrap();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/Tun")
+                .body(())
+                .unwrap();
+            let (response, _) = sender.send_request(request, true).unwrap();
+            readers.push(tokio::spawn(async move {
+                let mut body = response.await.unwrap().into_body();
+                let mut buffered = BytesMut::new();
+                let mut count = 0;
+                while let Some(chunk) = poll_fn(|cx| body.poll_data(cx)).await {
+                    buffered.extend_from_slice(&chunk.unwrap());
+                    while let Some(header) = parse_grpc_header(&buffered).unwrap() {
+                        let size = header.header_len + header.payload_len;
+                        if buffered.len() < size {
+                            break;
+                        }
+                        assert!(
+                            header.payload_len > 0
+                                && header.payload_len <= MAX_OUTBOUND_GRPC_PAYLOAD_BYTES
+                        );
+                        assert!(buffered[header.header_len..size].iter().all(|&b| b == 0x5a));
+                        buffered.advance(size);
+                        body.flow_control().release_capacity(size).unwrap();
+                        count += header.payload_len;
+                    }
+                }
+                assert_eq!(count, PAYLOAD_BYTES);
+                assert!(buffered.is_empty());
+            }));
+        }
+        timeout(Duration::from_secs(10), async {
+            for reader in readers {
+                reader.await.unwrap();
+            }
+        })
+        .await
+        .expect("multiplexed Hunk transfer stalled");
+        server.abort();
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn unread_stream_does_not_block_another_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+            GrpcH2cConnection::new(server_io)
+                .await
+                .unwrap()
+                .run(move |mut stream| {
+                    let id = accepted.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let size = if id == 0 { 256 * 1024 } else { 32 * 1024 };
+                        stream.write_all(&vec![0x42; size]).await?;
+                        stream.shutdown().await?;
+                        Ok(())
+                    }
+                })
+                .await
+        });
+        let mut builder = client::Builder::new();
+        builder.initial_window_size(2048);
+        let (mut sender, connection) = builder.handshake::<_, Bytes>(client_io).await.unwrap();
+        let driver = tokio::spawn(connection);
+        sender = sender.ready().await.unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/Tun")
+            .body(())
+            .unwrap();
+        let (slow, _) = sender.send_request(request, true).unwrap();
+        let _unread_body = slow.await.unwrap().into_body();
+        sender = sender.ready().await.unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/Tun")
+            .body(())
+            .unwrap();
+        let (fast, _) = sender.send_request(request, true).unwrap();
+        let mut body = fast.await.unwrap().into_body();
+        let received = timeout(Duration::from_secs(10), async {
+            let mut data = BytesMut::new();
+            let mut total = 0;
+            while let Some(chunk) = poll_fn(|cx| body.poll_data(cx)).await {
+                data.extend_from_slice(&chunk.unwrap());
+                while let Some(header) = parse_grpc_header(&data).unwrap() {
+                    let size = header.header_len + header.payload_len;
+                    if data.len() < size {
+                        break;
+                    }
+                    assert!(data[header.header_len..size].iter().all(|&b| b == 0x42));
+                    total += header.payload_len;
+                    data.advance(size);
+                    body.flow_control().release_capacity(size).unwrap();
+                }
+            }
+            assert!(data.is_empty());
+            total
+        })
+        .await
+        .expect("unread stream blocked an independent stream");
+        assert_eq!(received, 32 * 1024);
+        server.abort();
+        driver.abort();
+    }
+
+    #[tokio::test]
     async fn transport_write_all_succeeds() {
         let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
         let (done_tx, done_rx) = oneshot::channel::<Result<(), String>>();
@@ -846,7 +1010,10 @@ mod tests {
                         let done_tx = std::sync::Arc::clone(&done_tx);
                         async move {
                             let queue_limit = transport.limits.max_send_queue_bytes;
-                            transport.current_frame = Some(Bytes::from(vec![0u8; queue_limit]));
+                            transport.current_frame = Some(
+                                super::super::codec::encode_grpc_message(&vec![0u8; queue_limit])
+                                    .freeze(),
+                            );
                             transport.send_queue_bytes = queue_limit;
                             let result =
                                 match timeout(Duration::from_secs(1), transport.write(b"hello"))
