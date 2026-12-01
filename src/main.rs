@@ -2127,7 +2127,6 @@ mod tests {
             grpc_max_concurrent_streams: 7,
             grpc_max_read_buffer_bytes: 64 * 1024,
             grpc_max_inbound_hunk_bytes: 8 * 1024,
-            grpc_max_send_queue_bytes: 16 * 1024,
             max_connections: 10,
             max_tls_handshakes: 2,
             max_connections_per_ip: 3,
@@ -2158,7 +2157,6 @@ mod tests {
         assert_eq!(server.grpc_limits.max_concurrent_streams, 7);
         assert_eq!(server.grpc_limits.max_read_buffer_bytes, 64 * 1024);
         assert_eq!(server.grpc_limits.max_inbound_hunk_bytes, 8 * 1024);
-        assert_eq!(server.grpc_limits.max_send_queue_bytes, 16 * 1024);
         let server_run_task = tokio::spawn(async move {
             let _ = server.run().await;
         });
