@@ -11,6 +11,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 const HEADER_LEN: usize = 5;
 const UUID_LEN: usize = 16;
 const MAX_WRITE: usize = 32 * 1024;
+// A ServerHello's extensions have a 16-bit length, plus its fixed fields.
+const MAX_SERVER_HELLO: usize = 65535 + 256;
 
 /// An outer TLS transport able to transition its read side to the raw socket.
 ///
@@ -32,7 +34,8 @@ pub trait VisionSwitch {
 
 #[derive(Default)]
 struct DownlinkDetector {
-    first_record: BytesMut,
+    first_handshake: BytesMut,
+    handshake_len: Option<usize>,
     enabled: bool,
     disabled: bool,
     records_remaining: usize,
@@ -44,39 +47,6 @@ struct DownlinkDetector {
 impl DownlinkDetector {
     /// Byte offset of a complete application-data record in this write.
     fn observe(&mut self, input: &[u8]) -> Option<usize> {
-        if self.disabled {
-            return None;
-        }
-        if !self.enabled {
-            let previous = self.first_record.len();
-            self.first_record.extend_from_slice(input);
-            if self.first_record.len() < 5 {
-                return None;
-            }
-            let bytes = &self.first_record;
-            if bytes[..3] != [22, 3, 3] {
-                self.disabled = true;
-                return None;
-            }
-            let total = 5 + u16::from_be_bytes([bytes[3], bytes[4]]) as usize;
-            if total > 5 + 16384 + 256 {
-                self.disabled = true;
-                return None;
-            }
-            if bytes.len() < total {
-                return None;
-            }
-            if !is_tls13_server_hello(&bytes[..total]) {
-                self.disabled = true;
-                return None;
-            }
-            self.enabled = true;
-            let tail = self.first_record.split_off(total).freeze();
-            self.first_record.clear();
-            return self
-                .track(&tail)
-                .map(|offset| total.saturating_sub(previous) + offset);
-        }
         self.track(input)
     }
 
@@ -84,9 +54,35 @@ impl DownlinkDetector {
         let original_len = bytes.len();
         while !bytes.is_empty() && !self.disabled {
             if self.records_remaining > 0 {
-                let n = self.records_remaining.min(bytes.len());
+                let mut n = self.records_remaining.min(bytes.len());
+                if !self.enabled {
+                    // Buffer only the ServerHello handshake; handshake
+                    // fragments may span records or share a record with a
+                    // following handshake message.
+                    let needed = self.handshake_len.unwrap_or(4) - self.first_handshake.len();
+                    n = n.min(needed);
+                    self.first_handshake.extend_from_slice(&bytes[..n]);
+                }
                 self.records_remaining -= n;
                 bytes = &bytes[n..];
+                if !self.enabled && self.handshake_len.is_none() && self.first_handshake.len() == 4
+                {
+                    let h = &self.first_handshake;
+                    let total = 4 + ((h[1] as usize) << 16 | (h[2] as usize) << 8 | h[3] as usize);
+                    if h[0] != 2 || total > MAX_SERVER_HELLO {
+                        self.disabled = true;
+                        return None;
+                    }
+                    self.handshake_len = Some(total);
+                }
+                if !self.enabled && self.handshake_len == Some(self.first_handshake.len()) {
+                    if !is_tls13_server_hello(&self.first_handshake) {
+                        self.disabled = true;
+                        return None;
+                    }
+                    self.enabled = true;
+                    self.first_handshake.clear();
+                }
                 if self.records_remaining == 0 && self.current_app {
                     return Some(original_len - bytes.len());
                 }
@@ -97,7 +93,10 @@ impl DownlinkDetector {
             self.header_len += n;
             bytes = &bytes[n..];
             if self.header_len == 5 {
-                if self.record_header[1..3] != [3, 3] || !matches!(self.record_header[0], 20..=23) {
+                if self.record_header[1..3] != [3, 3]
+                    || !matches!(self.record_header[0], 20..=23)
+                    || (!self.enabled && self.record_header[0] != 22)
+                {
                     self.disabled = true;
                     return None;
                 }
@@ -118,16 +117,16 @@ impl DownlinkDetector {
 }
 
 fn is_tls13_server_hello(record: &[u8]) -> bool {
-    if record.len() < 49 || record[..3] != [22, 3, 3] || record[5] != 2 {
+    if record.len() < 44 || record[0] != 2 {
         return false;
     }
     let handshake_len =
-        (usize::from(record[6]) << 16) | (usize::from(record[7]) << 8) | usize::from(record[8]);
-    if handshake_len + 9 != record.len() || record[9..11] != [3, 3] {
+        (usize::from(record[1]) << 16) | (usize::from(record[2]) << 8) | usize::from(record[3]);
+    if handshake_len + 4 != record.len() || record[4..6] != [3, 3] {
         return false;
     }
-    let session_len = record[43] as usize;
-    let pos = 44 + session_len;
+    let session_len = record[38] as usize;
+    let pos = 39 + session_len;
     if pos + 5 > record.len() {
         return false;
     }
@@ -466,6 +465,74 @@ mod tests {
         let mut suffix = app[9..].to_vec();
         suffix.extend_from_slice(b"following raw data");
         assert_eq!(detector.observe(&suffix), Some(app.len() - 9));
+    }
+
+    #[test]
+    fn detector_handles_fragmented_and_coalesced_server_hello() {
+        let hello = hello(0x1301, true);
+        let body = &hello[5..];
+        let mut app = vec![23, 3, 3, 0, 17];
+        app.extend_from_slice(&[1; 17]);
+
+        // A handshake message may be split between TLS records at any byte.
+        for split in 1..body.len() {
+            let mut records = vec![22, 3, 3, 0, split as u8];
+            records.extend_from_slice(&body[..split]);
+            records.extend_from_slice(&[22, 3, 3, 0, (body.len() - split) as u8]);
+            records.extend_from_slice(&body[split..]);
+            records.extend_from_slice(&app);
+            let mut detector = DownlinkDetector::default();
+            for byte in &records[..records.len() - 1] {
+                assert_eq!(detector.observe(std::slice::from_ref(byte)), None);
+            }
+            assert_eq!(detector.observe(&records[records.len() - 1..]), Some(1));
+            assert!(detector.enabled, "split {split}");
+        }
+
+        // A record may carry another handshake after the ServerHello.
+        let mut combined = hello.clone();
+        combined[4] += 4;
+        combined.extend_from_slice(&[8, 0, 0, 0]);
+        combined.extend_from_slice(&app);
+        combined.extend_from_slice(b"next");
+        let mut detector = DownlinkDetector::default();
+        assert_eq!(detector.observe(&combined), Some(combined.len() - 4));
+    }
+
+    #[test]
+    fn detector_rejects_oversized_handshake_without_buffering_it() {
+        let mut detector = DownlinkDetector::default();
+        assert_eq!(
+            detector.observe(&[22, 3, 3, 0, 4, 2, 0xff, 0xff, 0xff]),
+            None
+        );
+        assert!(detector.disabled);
+        assert_eq!(detector.first_handshake.len(), 4);
+    }
+
+    #[test]
+    fn detector_checks_fragmented_hello_and_application_record_boundaries() {
+        let hello = hello(0x1301, true);
+        let body = &hello[5..];
+        let mut detector = DownlinkDetector::default();
+        let mut first = vec![22, 3, 3, 0, 2];
+        first.extend_from_slice(&body[..2]);
+        assert_eq!(detector.observe(&first), None);
+        assert_eq!(detector.observe(&[23, 3, 3, 0, 17]), None);
+        assert!(detector.disabled);
+
+        let mut fragmented = vec![22, 3, 3, 0, 2];
+        fragmented.extend_from_slice(&body[..2]);
+        fragmented.extend_from_slice(&[22, 3, 3, 0, (body.len() - 2) as u8]);
+        fragmented.extend_from_slice(&body[2..]);
+        let mut detector = DownlinkDetector::default();
+        assert_eq!(detector.observe(&fragmented), None);
+        let mut app = vec![23, 3, 3, 0, 17];
+        app.extend_from_slice(&[0x44; 17]);
+        assert_eq!(detector.observe(&app[..10]), None);
+        let mut rest = app[10..].to_vec();
+        rest.extend_from_slice(b"trailing");
+        assert_eq!(detector.observe(&rest), Some(app.len() - 10));
     }
 
     #[derive(Default)]

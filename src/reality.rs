@@ -648,6 +648,22 @@ impl AsyncRead for RealityTlsStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if self.direct_read {
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            // Drain plaintext that rustls decoded before the switch before
+            // reading direct bytes from the underlying socket.
+            match self.session.reader().fill_buf() {
+                Ok(data) if !data.is_empty() => {
+                    let n = data.len().min(buf.remaining());
+                    buf.put_slice(&data[..n]);
+                    self.session.reader().consume(n);
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
             return Pin::new(&mut self.io).poll_read(cx, buf);
         }
         loop {
@@ -684,17 +700,6 @@ impl VisionSwitch for RealityTlsStream {
     ) -> Poll<io::Result<()>> {
         if self.direct_read {
             return Poll::Ready(Ok(()));
-        }
-        match self.session.reader().fill_buf() {
-            Ok(data) if !data.is_empty() => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unread REALITY plaintext at Vision direct transition",
-                )))
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Poll::Ready(Err(error)),
         }
         self.io.enable_direct_read()?;
         self.direct_read = true;
@@ -796,7 +801,7 @@ mod tests {
     use aws_lc_rs::agreement;
     use base64::Engine as _;
     use bytes::Bytes;
-    use std::{future::poll_fn, pin::Pin, sync::Arc};
+    use std::{future::poll_fn, pin::Pin, sync::Arc, time::Duration};
     use tokio::net::{TcpListener, TcpStream};
 
     #[test]
@@ -862,6 +867,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, ReceiveStatus::Eof);
+    }
+
+    #[tokio::test]
+    async fn direct_read_drains_reality_plaintext_before_raw_socket() {
+        use crate::vision::VisionSwitch;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = ::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        let mut roots = ::rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let client_config = ::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = RealityTlsStream {
+                io: RecordIo::new(socket),
+                session: rustls::ServerConnection::new(Arc::new(server_config)).unwrap(),
+                prefix: Bytes::new(),
+                need_flush: false,
+                direct_read: false,
+                direct_write: false,
+            };
+            let mut marker = [0; 6];
+            stream.read_exact(&mut marker).await.unwrap();
+            assert_eq!(&marker, b"marker");
+            poll_fn(|cx| Pin::new(&mut stream).poll_switch_direct_read(cx))
+                .await
+                .unwrap();
+            let mut actual = vec![0; 12_003];
+            stream.read_exact(&mut actual).await.unwrap();
+            assert!(actual[..12_000].iter().all(|&byte| byte == 0x5a));
+            assert_eq!(&actual[12_000..], b"raw");
+        });
+        let socket = TcpStream::connect(address).await.unwrap();
+        let mut client = tokio_rustls::TlsConnector::from(Arc::new(client_config))
+            .connect("localhost".try_into().unwrap(), socket)
+            .await
+            .unwrap();
+        let mut plaintext = b"marker".to_vec();
+        plaintext.extend_from_slice(&[0x5a; 12_000]);
+        client.write_all(&plaintext).await.unwrap();
+        client.flush().await.unwrap();
+        client.get_mut().0.write_all(b"raw").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     fn cover_server_hello(key_byte: u8) -> Vec<u8> {

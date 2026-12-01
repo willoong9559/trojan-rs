@@ -1,6 +1,6 @@
 //! Vision-aware TLS server stream.
 use std::{
-    io::{self, Read},
+    io::{self, BufRead},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -33,21 +33,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionSwitch for VisionTlsStream<S> {
         if self.direct_read {
             return Poll::Ready(Ok(()));
         }
-        let (io, connection) = self.inner.get_mut();
-        // The marker must be the last plaintext emitted by rustls. Never
-        // silently discard extra data, even if a malicious peer sends it.
-        let mut probe = [0u8; 1];
-        match connection.reader().read(&mut probe) {
-            Ok(0) => {}
-            Ok(_) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "buffered TLS plaintext at Vision direct switch",
-                )))
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Poll::Ready(Err(e)),
-        }
+        let (io, _) = self.inner.get_mut();
+        // Any plaintext already decoded by rustls is drained by poll_read
+        // before reading direct bytes from the underlying socket.
         io.enable_direct_read()?;
         self.direct_read = true;
         Poll::Ready(Ok(()))
@@ -73,7 +61,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionTlsStream<S> {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if self.direct_read {
-            Pin::new(self.inner.get_mut().0).poll_read(cx, out)
+            if out.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let (io, connection) = self.inner.get_mut();
+            let mut reader = connection.reader();
+            match reader.fill_buf() {
+                Ok(data) if !data.is_empty() => {
+                    let n = out.remaining().min(data.len());
+                    out.put_slice(&data[..n]);
+                    reader.consume(n);
+                    Poll::Ready(Ok(()))
+                }
+                Ok(_) => Pin::new(io).poll_read(cx, out),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    Pin::new(io).poll_read(cx, out)
+                }
+                Err(error) => Poll::Ready(Err(error)),
+            }
         } else {
             Pin::new(&mut self.inner).poll_read(cx, out)
         }
@@ -182,7 +187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_switch_with_buffered_plaintext() {
+    async fn direct_read_drains_buffered_plaintext_before_socket_bytes() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
@@ -210,13 +215,73 @@ mod tests {
         );
         let mut client = client.unwrap();
         let mut server = VisionTlsStream::new(server.unwrap());
-        client.write_all(b"markerextra").await.unwrap();
+        let payload = vec![0x5a; 12_000];
+        let mut plaintext = b"marker".to_vec();
+        plaintext.extend_from_slice(&payload);
+        client.write_all(&plaintext).await.unwrap();
         client.flush().await.unwrap();
+        client.get_mut().0.write_all(b"raw").await.unwrap();
         let mut marker = [0; 6];
         server.read_exact(&mut marker).await.unwrap();
-        let error = std::future::poll_fn(|cx| Pin::new(&mut server).poll_switch_direct_read(cx))
+        std::future::poll_fn(|cx| Pin::new(&mut server).poll_switch_direct_read(cx))
             .await
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            .unwrap();
+        let mut actual = vec![0; payload.len() + 3];
+        server.read_exact(&mut actual).await.unwrap();
+        assert_eq!(&actual[..payload.len()], &payload);
+        assert_eq!(&actual[payload.len()..], b"raw");
+    }
+
+    #[tokio::test]
+    async fn vision_direct_marker_preserves_tls_tail_and_raw_bytes() {
+        use crate::vision::VisionStream;
+        use bytes::Bytes;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let (client, server) = tokio::join!(
+            tokio_rustls::TlsConnector::from(std::sync::Arc::new(client))
+                .connect("localhost".try_into().unwrap(), client_io),
+            tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server))
+                .accept(RecordIo::new(server_io)),
+        );
+        let mut client = client.unwrap();
+        let uuid = [0x43; 16];
+        let mut stream =
+            VisionStream::new(VisionTlsStream::new(server.unwrap()), uuid, Bytes::new());
+        let payload = vec![0x5a; 12_000];
+        let mut plaintext = uuid.to_vec();
+        plaintext.extend_from_slice(&[2, 0, 0, 0, 0]);
+        plaintext.extend_from_slice(&payload);
+        client.write_all(&plaintext).await.unwrap();
+        client.flush().await.unwrap();
+        client.get_mut().0.write_all(b"raw").await.unwrap();
+        let mut actual = vec![0; payload.len() + 3];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_exact(&mut actual),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&actual[..payload.len()], &payload);
+        assert_eq!(&actual[payload.len()..], b"raw");
     }
 }
