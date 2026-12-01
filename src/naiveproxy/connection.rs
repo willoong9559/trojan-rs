@@ -18,6 +18,7 @@ use crate::grpc::{GrpcLimits, GRPC_FLOW_CONTROL_TIMEOUT_SECS, MAX_FRAME_SIZE};
 use crate::socks5::Address;
 
 const CONNECTION_IDLE_TIMEOUT_SECS: u64 = 600;
+const HTTP2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const PREAMBLE_RESPONSE: &[u8] =
     b"<!doctype html><html><head><title>Welcome</title></head><body><h1>Welcome</h1></body></html>";
 
@@ -47,11 +48,22 @@ where
         credentials: Credentials,
         limits: GrpcLimits,
     ) -> io::Result<Self> {
-        let h2_conn = server::Builder::new()
+        Self::with_handshake_timeout(stream, credentials, limits, HTTP2_HANDSHAKE_TIMEOUT).await
+    }
+
+    async fn with_handshake_timeout(
+        stream: S,
+        credentials: Credentials,
+        limits: GrpcLimits,
+        duration: Duration,
+    ) -> io::Result<Self> {
+        let handshake = server::Builder::new()
             .max_frame_size(MAX_FRAME_SIZE)
             .max_concurrent_streams(limits.max_concurrent_streams)
-            .handshake(stream)
+            .handshake(stream);
+        let h2_conn = tokio::time::timeout(duration, handshake)
             .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP/2 handshake timed out"))?
             .map_err(|e| io::Error::other(format!("h2 handshake: {e}")))?;
         Ok(Self {
             h2_conn,
@@ -238,6 +250,23 @@ mod tests {
     use http::{header, HeaderMap, StatusCode};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn incomplete_h2_preface_times_out() {
+        let (server, mut client) = tokio::io::duplex(4096);
+        client.write_all(b"PRI * HTTP/2.0\r\n").await.unwrap();
+        let result = NaiveProxyConnection::with_handshake_timeout(
+            server,
+            Credentials {
+                username: "user".into(),
+                password: "pass".into(),
+            },
+            crate::grpc::GrpcLimits::default(),
+            Duration::from_millis(30),
+        )
+        .await;
+        assert!(matches!(result, Err(ref error) if error.kind() == std::io::ErrorKind::TimedOut));
+    }
 
     #[test]
     fn basic_credentials_and_connect_target_are_parsed() {

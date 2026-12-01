@@ -11,7 +11,7 @@ pub struct ParsedGrpcHeader {
 /// 帧结构: compression(1) + length(4) + protobuf tag(1) + varint(payload_len) + payload
 /// 当数据不足以完成头部解析时，返回 Ok(None)。
 pub fn parse_grpc_header(buf: &[u8]) -> io::Result<Option<ParsedGrpcHeader>> {
-    if buf.len() < 6 {
+    if buf.len() < 5 {
         return Ok(None);
     }
 
@@ -23,6 +23,17 @@ pub fn parse_grpc_header(buf: &[u8]) -> io::Result<Option<ParsedGrpcHeader>> {
     }
 
     let grpc_frame_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    // A proto3 Hunk with an unset/empty bytes field is encoded as an empty
+    // protobuf message. It is a valid empty Hunk, not the start of the next.
+    if grpc_frame_len == 0 {
+        return Ok(Some(ParsedGrpcHeader {
+            header_len: 5,
+            payload_len: 0,
+        }));
+    }
+    if buf.len() < 6 {
+        return Ok(None);
+    }
     if buf[5] != 0x0A {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -30,12 +41,24 @@ pub fn parse_grpc_header(buf: &[u8]) -> io::Result<Option<ParsedGrpcHeader>> {
         ));
     }
 
-    let (payload_len_u64, varint_bytes) = match decode_varint_partial(&buf[6..])? {
-        Some(v) => v,
-        None => return Ok(None),
-    };
-    let payload_len = payload_len_u64 as usize;
-    let msg_len = 1 + varint_bytes + payload_len;
+    // Never read a length varint from the following gRPC message.
+    let available_varint = (buf.len() - 6).min(grpc_frame_len - 1);
+    let (payload_len_u64, varint_bytes) =
+        match decode_varint_partial(&buf[6..6 + available_varint])? {
+            Some(v) => v,
+            None if buf.len() - 5 >= grpc_frame_len => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete protobuf length",
+                ));
+            }
+            None => return Ok(None),
+        };
+    let payload_len = usize::try_from(payload_len_u64)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "protobuf length overflow"))?;
+    let msg_len = payload_len
+        .checked_add(1 + varint_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "protobuf length overflow"))?;
 
     if msg_len != grpc_frame_len {
         return Err(io::Error::new(
@@ -81,10 +104,10 @@ fn decode_varint_partial(data: &[u8]) -> io::Result<Option<(u64, usize)>> {
     let mut shift = 0;
 
     for (i, &byte) in data.iter().enumerate() {
-        if i >= 10 {
+        if i >= 10 || (i == 9 && byte > 1) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "varint too long",
+                "varint overflow",
             ));
         }
 
@@ -126,5 +149,52 @@ mod tests {
 
         assert_eq!(header.payload_len, payload.len());
         assert_eq!(header.header_len + header.payload_len, frame.len());
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::{encode_grpc_message, parse_grpc_header};
+
+    #[test]
+    fn accepts_empty_message_before_nonempty_hunk() {
+        let mut frames = vec![0, 0, 0, 0, 0];
+        frames.extend_from_slice(&encode_grpc_message(b"A"));
+        let empty = parse_grpc_header(&frames).unwrap().unwrap();
+        assert_eq!((empty.header_len, empty.payload_len), (5, 0));
+        let next = parse_grpc_header(&frames[empty.header_len..])
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.payload_len, 1);
+        assert_eq!(&frames[empty.header_len + next.header_len..], b"A");
+    }
+
+    #[test]
+    fn rejects_overflowing_and_too_large_varints() {
+        for last in [1, 2, 0x80] {
+            let mut frame = vec![0, 0, 0, 0, 11, 10];
+            frame.extend_from_slice(&[255; 9]);
+            frame.push(last);
+            assert!(parse_grpc_header(&frame).is_err());
+        }
+    }
+
+    #[test]
+    fn varint_must_not_read_the_next_message() {
+        let mut frame = vec![0, 0, 0, 0, 2, 10, 0x80];
+        frame.extend_from_slice(&encode_grpc_message(b"A"));
+        assert!(parse_grpc_header(&frame).is_err());
+    }
+
+    #[test]
+    fn partial_header_waits_for_more_data() {
+        let frame = encode_grpc_message(&vec![3; 16384]);
+        for end in 0..9 {
+            assert!(parse_grpc_header(&frame[..end]).unwrap().is_none());
+        }
+        assert_eq!(
+            parse_grpc_header(&frame[..9]).unwrap().unwrap().payload_len,
+            16384
+        );
     }
 }

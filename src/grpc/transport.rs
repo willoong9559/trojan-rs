@@ -389,11 +389,19 @@ impl AsyncRead for GrpcH2cTransport {
                     }
                     Ok(None) => {
                         if self.recv_closed {
-                            return Poll::Ready(Ok(()));
+                            return if self.read_pending.is_empty() {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "gRPC stream closed in the middle of a message header",
+                                )))
+                            };
                         }
                         match self.poll_recv_data(cx) {
                             Poll::Ready(Ok(true)) => continue,
-                            Poll::Ready(Ok(false)) => return Poll::Ready(Ok(())),
+                            // Re-check buffered bytes now that the receive side is closed.
+                            Poll::Ready(Ok(false)) => continue,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                             Poll::Pending => return Poll::Pending,
                         }
@@ -596,6 +604,62 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("exceeds configured maximum"));
+    }
+
+    #[tokio::test]
+    async fn truncated_hunk_header_is_unexpected_eof() {
+        let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+        let (results_tx, mut results_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            GrpcH2cConnection::new(server_io)
+                .await
+                .unwrap()
+                .run(move |mut stream| {
+                    let results_tx = results_tx.clone();
+                    async move {
+                        let mut payload = Vec::new();
+                        let result = stream.read_to_end(&mut payload).await;
+                        results_tx
+                            .send((payload, result.map_err(|e| e.kind())))
+                            .unwrap();
+                        Ok(())
+                    }
+                })
+                .await
+        });
+        let (mut sender, connection) = client::Builder::new()
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        let driver = tokio::spawn(connection);
+
+        for (wire, expected_payload, expected_error) in [
+            (vec![], vec![], None),
+            (vec![0, 0, 0], vec![], Some(io::ErrorKind::UnexpectedEof)),
+            (
+                vec![0, 0, 0, 0, 3, 0x0a, 0x80],
+                vec![],
+                Some(io::ErrorKind::UnexpectedEof),
+            ),
+            (vec![0, 0, 0, 0, 3, 0x0a, 1, b'A'], vec![b'A'], None),
+        ] {
+            sender = sender.ready().await.unwrap();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/Tun")
+                .body(())
+                .unwrap();
+            let (_response, mut body) = sender.send_request(request, false).unwrap();
+            body.send_data(Bytes::from(wire), true).unwrap();
+            let (payload, result) = timeout(Duration::from_secs(3), results_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(payload, expected_payload);
+            assert_eq!(result.err(), expected_error);
+        }
+        server.abort();
+        driver.abort();
     }
 
     #[tokio::test]

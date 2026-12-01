@@ -15,6 +15,7 @@ use super::transport::GrpcH2cTransport;
 use super::{GrpcLimits, GRPC_FLOW_CONTROL_TIMEOUT_SECS, MAX_FRAME_SIZE};
 
 const GRPC_CONNECTION_IDLE_TIMEOUT_SECS: u64 = 600;
+const HTTP2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// gRPC HTTP/2 连接管理器
 ///
@@ -48,11 +49,28 @@ where
         expected_service_name: Option<String>,
         limits: GrpcLimits,
     ) -> io::Result<Self> {
-        let h2_conn = server::Builder::new()
+        Self::with_handshake_timeout(
+            stream,
+            expected_service_name,
+            limits,
+            HTTP2_HANDSHAKE_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn with_handshake_timeout(
+        stream: S,
+        expected_service_name: Option<String>,
+        limits: GrpcLimits,
+        duration: Duration,
+    ) -> io::Result<Self> {
+        let handshake = server::Builder::new()
             .max_frame_size(MAX_FRAME_SIZE)
             .max_concurrent_streams(limits.max_concurrent_streams)
-            .handshake(stream)
+            .handshake(stream);
+        let h2_conn = tokio::time::timeout(duration, handshake)
             .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP/2 handshake timed out"))?
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2 handshake: {}", e)))?;
 
         Ok(Self {
@@ -170,7 +188,7 @@ where
                         .status(StatusCode::OK)
                         .header("content-type", "application/grpc")
                         .header("te", "trailers")
-                        .header("grpc-accept-encoding", "identity,deflate,gzip")
+                        .header("grpc-accept-encoding", "identity")
                         .body(())
                         .unwrap();
 
@@ -264,6 +282,20 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::time::{timeout, Duration};
 
+    #[tokio::test]
+    async fn incomplete_h2_preface_times_out() {
+        let (server, mut client) = tokio::io::duplex(4096);
+        client.write_all(b"PRI * HTTP/2.0\r\n").await.unwrap();
+        let result = GrpcH2cConnection::with_handshake_timeout(
+            server,
+            None,
+            GrpcLimits::default(),
+            Duration::from_millis(30),
+        )
+        .await;
+        assert!(matches!(result, Err(ref error) if error.kind() == io::ErrorKind::TimedOut));
+    }
+
     #[test]
     fn grpc_path_parser_extracts_service_name() {
         assert_eq!(
@@ -340,6 +372,10 @@ mod tests {
             .await
             .expect("second response headers timeout")
             .expect("second response future failed");
+        assert_eq!(
+            ok_response.headers().get("grpc-accept-encoding").unwrap(),
+            "identity"
+        );
         let mut ok_body = ok_response.into_body();
         let trailers = timeout(Duration::from_secs(3), ok_body.trailers())
             .await
