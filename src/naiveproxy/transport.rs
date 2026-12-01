@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 use tracing::warn;
 
-use crate::grpc::{GrpcLimits, MAX_FRAME_SIZE};
+use crate::grpc::GrpcLimits;
 
 const INIT_BUF: usize = 16 * 1024;
 // Keep the same small, fair outbound unit as the gRPC transport.  NaiveProxy
@@ -130,13 +130,17 @@ impl NaiveH2Transport {
                 self.current_frame = None;
                 self.current_offset = 0;
                 self.send_capacity_deadline = None;
+                // Return any surplus reservation to other streams sharing the
+                // HTTP/2 connection.
+                self.send_stream.reserve_capacity(0);
                 continue;
             }
             let capacity = self.send_stream.capacity();
             if capacity == 0 {
-                let deadline = self.send_capacity_deadline.get_or_insert_with(|| {
-                    Box::pin(tokio::time::sleep(self.send_capacity_timeout))
-                });
+                let timeout = self.send_capacity_timeout;
+                let deadline = self
+                    .send_capacity_deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
                 if deadline.as_mut().poll(cx).is_ready() {
                     self.send_closed = true;
                     self.send_stream.send_reset(Reason::CANCEL);
@@ -145,20 +149,25 @@ impl NaiveH2Transport {
                         "NaiveProxy stream flow-control capacity timed out",
                     )));
                 }
-                self.send_stream.reserve_capacity(MAX_FRAME_SIZE as usize);
-                match self.send_stream.poll_capacity(cx) {
-                    Poll::Ready(Some(Ok(cap))) if cap > 0 => continue,
-                    Poll::Ready(Some(Err(error))) => {
-                        return Poll::Ready(Err(h2_error(error, "NaiveProxy capacity error")))
+                self.send_stream
+                    .reserve_capacity(frame.len() - self.current_offset);
+                loop {
+                    match self.send_stream.poll_capacity(cx) {
+                        Poll::Ready(Some(Ok(cap))) if cap > 0 => break,
+                        Poll::Ready(Some(Ok(_))) => continue,
+                        Poll::Ready(Some(Err(error))) => {
+                            return Poll::Ready(Err(h2_error(error, "NaiveProxy capacity error")))
+                        }
+                        Poll::Ready(None) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "NaiveProxy stream closed",
+                            )))
+                        }
+                        Poll::Pending => return Poll::Pending,
                     }
-                    Poll::Ready(None) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "NaiveProxy stream closed",
-                        )))
-                    }
-                    Poll::Ready(Some(Ok(_))) | Poll::Pending => return Poll::Pending,
                 }
+                continue;
             }
             self.send_capacity_deadline = None;
             let end = (self.current_offset + capacity).min(frame.len());
@@ -172,18 +181,7 @@ impl NaiveH2Transport {
     }
 
     fn set_outbound_frame(&mut self, payload: &[u8]) {
-        if self.padding_enabled && self.outbound_paddings_remaining > 0 {
-            self.outbound_paddings_remaining -= 1;
-            let padding_len = rand::rng().random_range(0..=255usize);
-            let mut frame = BytesMut::with_capacity(3 + payload.len() + padding_len);
-            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-            frame.extend_from_slice(&[padding_len as u8]);
-            frame.extend_from_slice(payload);
-            frame.resize(frame.len() + padding_len, 0);
-            self.current_frame = Some(frame.freeze());
-        } else {
-            self.current_frame = Some(Bytes::copy_from_slice(payload));
-        }
+        self.current_frame = Some(Bytes::copy_from_slice(payload));
         self.current_offset = 0;
     }
 }
@@ -205,6 +203,25 @@ impl AsyncRead for NaiveH2Transport {
                 self.read_remaining -= count;
                 self.reset_read_buffer_if_needed();
                 return Poll::Ready(Ok(()));
+            }
+            if self.read_remaining > 0 {
+                if self.recv_closed {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "NaiveProxy stream ended in padded payload",
+                    )));
+                }
+                match self.poll_recv_data(cx) {
+                    Poll::Ready(Ok(true)) => continue,
+                    Poll::Ready(Ok(false)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "NaiveProxy stream ended in padded payload",
+                        )));
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
             }
             if self.read_remaining == 0 && self.padding_remaining > 0 {
                 if self.read_pending.len() >= self.padding_remaining {
@@ -231,12 +248,6 @@ impl AsyncRead for NaiveH2Transport {
                     let payload_len =
                         u16::from_be_bytes([self.read_pending[0], self.read_pending[1]]) as usize;
                     let padding_len = self.read_pending[2] as usize;
-                    if payload_len > self.limits.max_inbound_hunk_bytes {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "NaiveProxy padded payload exceeds configured maximum",
-                        )));
-                    }
                     self.consume(3);
                     self.read_remaining = payload_len;
                     self.padding_remaining = padding_len;
@@ -244,6 +255,9 @@ impl AsyncRead for NaiveH2Transport {
                     continue;
                 }
                 if self.recv_closed {
+                    if self.read_pending.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "NaiveProxy stream ended in padded header",
@@ -295,6 +309,61 @@ impl AsyncWrite for NaiveH2Transport {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if self.padding_enabled && self.outbound_paddings_remaining > 0 {
+            // Send only complete padded records. A peer is permitted to wait
+            // for the entire record before returning connection-level credit.
+            loop {
+                let capacity = self.send_stream.capacity();
+                if capacity >= 4 {
+                    self.send_capacity_deadline = None;
+                    let padding_limit = (capacity - 4).min(255);
+                    let padding_len = rand::rng().random_range(0..=padding_limit);
+                    let count = buf
+                        .len()
+                        .min(MAX_OUTBOUND_PAYLOAD_BYTES)
+                        .min(capacity - 3 - padding_len);
+                    let mut frame = BytesMut::with_capacity(3 + count + padding_len);
+                    frame.extend_from_slice(&(count as u16).to_be_bytes());
+                    frame.extend_from_slice(&[padding_len as u8]);
+                    frame.extend_from_slice(&buf[..count]);
+                    frame.resize(frame.len() + padding_len, 0);
+                    self.send_stream
+                        .send_data(frame.freeze(), false)
+                        .map_err(|error| h2_error(error, "NaiveProxy send error"))?;
+                    self.outbound_paddings_remaining -= 1;
+                    self.send_stream.reserve_capacity(0);
+                    return Poll::Ready(Ok(count));
+                }
+                let timeout = self.send_capacity_timeout;
+                let deadline = self
+                    .send_capacity_deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                if deadline.as_mut().poll(cx).is_ready() {
+                    self.send_closed = true;
+                    self.send_stream.send_reset(Reason::CANCEL);
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "NaiveProxy stream flow-control capacity timed out",
+                    )));
+                }
+                self.send_stream
+                    .reserve_capacity(buf.len().min(MAX_OUTBOUND_PAYLOAD_BYTES) + 3 + 255);
+                match self.send_stream.poll_capacity(cx) {
+                    Poll::Ready(Some(Ok(cap))) if cap >= 4 => continue,
+                    Poll::Ready(Some(Ok(_))) => continue,
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(Err(error))) => {
+                        return Poll::Ready(Err(h2_error(error, "NaiveProxy capacity error")))
+                    }
+                    Poll::Ready(None) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "NaiveProxy stream closed",
+                        )))
+                    }
+                }
+            }
+        }
         let count = buf.len().min(MAX_OUTBOUND_PAYLOAD_BYTES);
         self.set_outbound_frame(&buf[..count]);
         let _ = self.poll_send_frame(cx);
@@ -331,5 +400,173 @@ fn h2_error(error: h2::Error, context: &str) -> io::Error {
         io::Error::new(io::ErrorKind::BrokenPipe, "NaiveProxy stream closed")
     } else {
         io::Error::other(format!("{context}: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod padded_eof_tests {
+    use super::*;
+    use crate::grpc::GrpcLimits;
+    use h2::{client, server};
+    use http::{Request, Response};
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    async fn read_padded(wire: &'static [u8]) -> (Vec<u8>, Option<io::ErrorKind>) {
+        let (server_io, client_io) = tokio::io::duplex(65536);
+        let (tx, rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let mut connection = server::handshake(server_io).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            let send = respond
+                .send_response(Response::builder().status(200).body(()).unwrap(), false)
+                .unwrap();
+            let mut limits = GrpcLimits::default();
+            limits.max_inbound_hunk_bytes = 1;
+            let mut stream = NaiveH2Transport::with_flow_control_timeout(
+                request.into_body(),
+                send,
+                Duration::from_secs(3),
+                limits,
+                true,
+            );
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let result = stream.read_to_end(&mut data).await;
+                let _ = tx.send((data, result.err().map(|e| e.kind())));
+            });
+            while connection.accept().await.is_some() {}
+        });
+        let (mut sender, connection) = client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let request = Request::builder()
+            .method("CONNECT")
+            .uri("example.com:443")
+            .body(())
+            .unwrap();
+        let (_response, mut body) = sender.send_request(request, false).unwrap();
+        body.send_data(Bytes::from_static(wire), true).unwrap();
+        let result = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+        server_task.abort();
+        driver.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn record_boundary_eof_and_truncation() {
+        assert_eq!(read_padded(b"").await, (vec![], None));
+        assert_eq!(
+            read_padded(&[0, 3, 2, b'a', b'b', b'c', 0, 0]).await,
+            (b"abc".to_vec(), None)
+        );
+        assert_eq!(
+            read_padded(&[0, 3, 0, b'a', b'b']).await,
+            (b"ab".to_vec(), Some(io::ErrorKind::UnexpectedEof))
+        );
+        assert_eq!(
+            read_padded(&[0, 3, 2, b'a', b'b', b'c', 0]).await,
+            (b"abc".to_vec(), Some(io::ErrorKind::UnexpectedEof))
+        );
+        assert_eq!(
+            read_padded(&[0, 3]).await,
+            (vec![], Some(io::ErrorKind::UnexpectedEof))
+        );
+    }
+}
+
+#[cfg(test)]
+mod send_flow_tests {
+    use super::*;
+    use futures_util::future::poll_fn;
+    use h2::{client, server};
+    use http::{Request, Response};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    async fn check_released_capacity(padding: bool) {
+        let (server_io, client_io) = tokio::io::duplex(65536);
+        let (capacity_tx, capacity_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let mut connection = server::handshake(server_io).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            let send = respond
+                .send_response(Response::builder().status(200).body(()).unwrap(), false)
+                .unwrap();
+            let mut stream = NaiveH2Transport::with_flow_control_timeout(
+                request.into_body(),
+                send,
+                Duration::from_secs(3),
+                GrpcLimits::default(),
+                padding,
+            );
+            tokio::spawn(async move {
+                stream.write_all(b"A").await.unwrap();
+                stream.flush().await.unwrap();
+                capacity_tx.send(stream.send_stream.capacity()).unwrap();
+                std::future::pending::<()>().await;
+                drop(stream);
+            });
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            let send = respond
+                .send_response(Response::builder().status(200).body(()).unwrap(), false)
+                .unwrap();
+            tokio::spawn(async move {
+                let mut stream = NaiveH2Transport::with_flow_control_timeout(
+                    request.into_body(),
+                    send,
+                    Duration::from_secs(3),
+                    GrpcLimits::default(),
+                    padding,
+                );
+                stream.write_all(b"B").await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            while connection.accept().await.is_some() {}
+        });
+        let (mut sender, connection) = client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let request = || {
+            Request::builder()
+                .method("CONNECT")
+                .uri("example.com:443")
+                .body(())
+                .unwrap()
+        };
+        let (first, _) = sender.send_request(request(), true).unwrap();
+        let _first_body = first.await.unwrap().into_body();
+        let capacity = timeout(Duration::from_secs(3), capacity_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(capacity, 0, "idle stream retained shared capacity");
+        sender = sender.ready().await.unwrap();
+        let (second, _) = sender.send_request(request(), true).unwrap();
+        let mut body = second.await.unwrap().into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = timeout(Duration::from_secs(3), poll_fn(|cx| body.poll_data(cx)))
+            .await
+            .unwrap()
+        {
+            let chunk = chunk.unwrap();
+            data.extend_from_slice(&chunk);
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+        }
+        if padding {
+            assert_eq!(u16::from_be_bytes([data[0], data[1]]), 1);
+            assert_eq!(data[3], b'B');
+            assert_eq!(data.len(), 4 + data[2] as usize);
+        } else {
+            assert_eq!(data, b"B");
+        }
+        server_task.abort();
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_stream_releases_shared_send_capacity() {
+        check_released_capacity(false).await;
+        check_released_capacity(true).await;
     }
 }

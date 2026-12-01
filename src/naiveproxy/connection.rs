@@ -392,4 +392,165 @@ mod tests {
             .unwrap();
         client_driver.abort();
     }
+
+    #[tokio::test]
+    async fn shared_window_completes_when_credit_follows_complete_padding_record() {
+        const STREAMS: usize = 1;
+        const RECORDS: usize = 8;
+        const PAYLOAD: usize = 1024;
+        let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            NaiveProxyConnection::with_limits(
+                server_io,
+                Credentials {
+                    username: "user".into(),
+                    password: "password".into(),
+                },
+                crate::grpc::GrpcLimits::default(),
+            )
+            .await
+            .unwrap()
+            .run(|mut connect| async move {
+                for _ in 0..RECORDS {
+                    connect.transport.write_all(&[0x5a; PAYLOAD]).await?;
+                }
+                connect.transport.shutdown().await?;
+                Ok(())
+            })
+            .await
+        });
+        let (mut sender, connection) = client::Builder::new()
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        let driver = tokio::spawn(connection);
+        let mut readers = Vec::new();
+        for _ in 0..STREAMS {
+            sender = sender.ready().await.unwrap();
+            let request = Request::builder()
+                .method("CONNECT")
+                .uri("example.com:443")
+                .header(
+                    header::PROXY_AUTHORIZATION,
+                    format!("Basic {}", STANDARD.encode("user:password")),
+                )
+                .header("padding", "client-padding")
+                .body(())
+                .unwrap();
+            let (response, _) = sender.send_request(request, true).unwrap();
+            readers.push(tokio::spawn(async move {
+                let mut body = response.await.unwrap().into_body();
+                let mut buffer = Vec::new();
+                let mut records = 0;
+                let mut received = 0;
+                while let Some(chunk) = poll_fn(|cx| body.poll_data(cx)).await {
+                    buffer.extend_from_slice(&chunk.unwrap());
+                    while records < RECORDS && buffer.len() >= 3 {
+                        let payload_len = u16::from_be_bytes([buffer[0], buffer[1]]) as usize;
+                        let length = 3 + payload_len + buffer[2] as usize;
+                        if buffer.len() < length {
+                            break;
+                        }
+                        assert!(payload_len > 0 && payload_len <= PAYLOAD);
+                        assert!(buffer[3..3 + payload_len].iter().all(|b| *b == 0x5a));
+                        received += payload_len;
+                        buffer.drain(..length);
+                        body.flow_control().release_capacity(length).unwrap();
+                        records += 1;
+                    }
+                    if records == RECORDS && !buffer.is_empty() {
+                        assert!(buffer.iter().all(|b| *b == 0x5a));
+                        received += buffer.len();
+                        body.flow_control().release_capacity(buffer.len()).unwrap();
+                        buffer.clear();
+                    }
+                }
+                assert!(buffer.is_empty());
+                assert!(records <= RECORDS);
+                assert_eq!(received, RECORDS * PAYLOAD);
+            }));
+        }
+        timeout(Duration::from_secs(10), async {
+            for reader in readers {
+                reader.await.unwrap();
+            }
+        })
+        .await
+        .expect("padded streams stalled with shared flow control");
+        server.abort();
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn padded_writes_complete_with_small_stream_windows() {
+        for window in [4, 8, 16, 258, 259, 1024] {
+            let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+            let server = tokio::spawn(async move {
+                NaiveProxyConnection::with_limits(
+                    server_io,
+                    Credentials {
+                        username: "user".into(),
+                        password: "password".into(),
+                    },
+                    crate::grpc::GrpcLimits::default(),
+                )
+                .await
+                .unwrap()
+                .run(|mut connect| async move {
+                    connect.transport.write_all(&[0x5a; 64]).await?;
+                    connect.transport.shutdown().await?;
+                    Ok(())
+                })
+                .await
+            });
+            let mut builder = client::Builder::new();
+            builder.initial_window_size(window);
+            let (mut sender, connection) = builder.handshake::<_, Bytes>(client_io).await.unwrap();
+            let driver = tokio::spawn(connection);
+            sender = sender.ready().await.unwrap();
+            let request = Request::builder()
+                .method("CONNECT")
+                .uri("example.com:443")
+                .header(
+                    header::PROXY_AUTHORIZATION,
+                    format!("Basic {}", STANDARD.encode("user:password")),
+                )
+                .header("padding", "client-padding")
+                .body(())
+                .unwrap();
+            let (response, _) = sender.send_request(request, true).unwrap();
+            let mut body = response.await.unwrap().into_body();
+            let result = timeout(Duration::from_secs(5), async {
+                let mut buffer = Vec::new();
+                let mut records = 0;
+                let mut received = Vec::new();
+                while let Some(chunk) = poll_fn(|cx| body.poll_data(cx)).await {
+                    buffer.extend_from_slice(&chunk.unwrap());
+                    while records < 8 && buffer.len() >= 3 {
+                        let payload_len = u16::from_be_bytes([buffer[0], buffer[1]]) as usize;
+                        let len = 3 + payload_len + buffer[2] as usize;
+                        if buffer.len() < len {
+                            break;
+                        }
+                        received.extend_from_slice(&buffer[3..3 + payload_len]);
+                        buffer.drain(..len);
+                        body.flow_control().release_capacity(len).unwrap();
+                        records += 1;
+                    }
+                    if records == 8 && !buffer.is_empty() {
+                        received.extend_from_slice(&buffer);
+                        body.flow_control().release_capacity(buffer.len()).unwrap();
+                        buffer.clear();
+                    }
+                }
+                assert!(buffer.is_empty());
+                received
+            })
+            .await
+            .unwrap_or_else(|_| panic!("window {window} stalled"));
+            assert_eq!(result, vec![0x5a; 64], "window {window}");
+            server.abort();
+            driver.abort();
+        }
+    }
 }
