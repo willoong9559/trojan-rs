@@ -72,7 +72,7 @@ pub struct InboundSettings {
     pub transport: InboundTransport,
     pub protocol: InboundProtocol,
     pub password: String,
-    /// Optional VLESS flow control, currently `xtls-rprx-vision`.
+    /// Optional VLESS Vision or legacy Trojan/VLESS Direct flow control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<String>,
     /// HTTP Basic user name required by `protocol = "naiveproxy"`.
@@ -119,6 +119,9 @@ pub struct ServerConfig {
 
     #[arg(skip)]
     pub enable_vision: bool,
+
+    #[arg(skip)]
+    pub enable_direct: bool,
 
     #[arg(skip)]
     pub enable_ws: bool,
@@ -321,18 +324,41 @@ impl ServerConfig {
 
         let mut expanded = Vec::new();
         for inbound in &self.inbounds {
-            if let Some(flow) = &inbound.flow {
-                if flow != "xtls-rprx-vision" {
-                    return Err(anyhow!("unsupported inbound flow {flow:?}"));
-                }
-                if inbound.protocol != InboundProtocol::Vless {
-                    return Err(anyhow!("flow is only supported for VLESS"));
-                }
-                if inbound.transport != InboundTransport::Tcp || inbound.unix_path.is_some() {
-                    return Err(anyhow!("Vision requires a native TCP listener"));
-                }
-                if inbound.tls.is_none() && !inbound.acme && inbound.reality.is_none() {
-                    return Err(anyhow!("Vision requires TLS, ACME, or REALITY"));
+            if let Some(flow) = inbound.flow.as_deref() {
+                match flow {
+                    "xtls-rprx-vision" => {
+                        if inbound.protocol != InboundProtocol::Vless {
+                            return Err(anyhow!("Vision is only supported for VLESS"));
+                        }
+                        if inbound.transport != InboundTransport::Tcp || inbound.unix_path.is_some()
+                        {
+                            return Err(anyhow!("Vision requires a native TCP listener"));
+                        }
+                        if inbound.tls.is_none() && !inbound.acme && inbound.reality.is_none() {
+                            return Err(anyhow!("Vision requires TLS, ACME, or REALITY"));
+                        }
+                    }
+                    "xtls-rprx-direct" => {
+                        if !matches!(
+                            inbound.protocol,
+                            InboundProtocol::Trojan | InboundProtocol::Vless
+                        ) {
+                            return Err(anyhow!(
+                                "legacy Direct is only supported for Trojan and VLESS"
+                            ));
+                        }
+                        if inbound.transport != InboundTransport::Tcp || inbound.unix_path.is_some()
+                        {
+                            return Err(anyhow!("legacy Direct requires a native TCP listener"));
+                        }
+                        if inbound.reality.is_some() {
+                            return Err(anyhow!("legacy Direct cannot be combined with REALITY"));
+                        }
+                        if inbound.tls.is_none() && !inbound.acme {
+                            return Err(anyhow!("legacy Direct requires TLS or ACME"));
+                        }
+                    }
+                    _ => return Err(anyhow!("unsupported inbound flow {flow:?}")),
                 }
             }
             if inbound.transport == InboundTransport::WebSocket {
@@ -439,7 +465,8 @@ impl ServerConfig {
                     normalize_grpc_service_name(inbound.grpc_service_name.clone())?;
                 config.password = inbound.password.trim().to_string();
                 config.protocol = inbound.protocol;
-                config.enable_vision = inbound.flow.is_some();
+                config.enable_vision = inbound.flow.as_deref() == Some("xtls-rprx-vision");
+                config.enable_direct = inbound.flow.as_deref() == Some("xtls-rprx-direct");
                 config.vmess_alter_id = inbound.vmess_alter_id;
                 config.shadowsocks_method = inbound.shadowsocks_method.clone();
                 config.use_acme = inbound.acme;
@@ -496,7 +523,8 @@ impl ServerConfig {
                     normalize_grpc_service_name(inbound.grpc_service_name.clone())?;
                 config.password = inbound.password.trim().to_string();
                 config.protocol = inbound.protocol;
-                config.enable_vision = inbound.flow.is_some();
+                config.enable_vision = inbound.flow.as_deref() == Some("xtls-rprx-vision");
+                config.enable_direct = inbound.flow.as_deref() == Some("xtls-rprx-direct");
                 config.vmess_alter_id = inbound.vmess_alter_id;
                 config.shadowsocks_method = inbound.shadowsocks_method.clone();
                 config.use_acme = inbound.acme;
@@ -957,6 +985,7 @@ impl TomlConfig {
             password: String::new(),
             protocol: InboundProtocol::Trojan,
             enable_vision: false,
+            enable_direct: false,
             enable_ws: false,
             enable_grpc: false,
             enable_naiveproxy: false,
@@ -1167,6 +1196,72 @@ mod tests {
         assert!(config.expand_inbounds().is_err());
         config.inbounds[0].flow = None;
         assert!(!config.expand_inbounds().unwrap()[0].enable_vision);
+    }
+
+    #[test]
+    fn legacy_direct_requires_compatible_protocol_transport_and_security() {
+        let mut config = test_config();
+        config.inbounds[0].flow = Some("xtls-rprx-direct".into());
+        assert!(config.expand_inbounds().is_err());
+        config.inbounds[0].tls = Some(super::TlsSettings {
+            cert: "cert.pem".into(),
+            key: "key.pem".into(),
+            cert_chain: Vec::new(),
+        });
+        let direct = &config.expand_inbounds().unwrap()[0];
+        assert!(direct.enable_direct);
+        assert!(!direct.enable_vision);
+
+        config.inbounds[0].protocol = super::InboundProtocol::Vless;
+        config.inbounds[0].password = "01234567-89ab-cdef-0123-456789abcdef".into();
+        assert!(config.expand_inbounds().unwrap()[0].enable_direct);
+        config.inbounds[0].protocol = super::InboundProtocol::Vmess;
+        assert!(config.expand_inbounds().is_err());
+        config.inbounds[0].protocol = super::InboundProtocol::Trojan;
+        config.inbounds[0].transport = super::InboundTransport::Grpc;
+        assert!(config.expand_inbounds().is_err());
+        config.inbounds[0].transport = super::InboundTransport::WebSocket;
+        assert!(config.expand_inbounds().is_err());
+        config.inbounds[0].transport = super::InboundTransport::Tcp;
+        config.inbounds[0].unix_path = Some("/tmp/direct.sock".into());
+        assert!(config.expand_inbounds().is_err());
+        config.inbounds[0].unix_path = None;
+        config.inbounds[0].tls = None;
+        config.inbounds[0].reality = Some(super::RealityTomlSettings {
+            dest: "example.com:443".into(),
+            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            short_ids: vec!["01".into()],
+            max_time_diff_ms: None,
+        });
+        assert!(config
+            .expand_inbounds()
+            .unwrap_err()
+            .to_string()
+            .contains("REALITY"));
+    }
+
+    #[test]
+    fn legacy_direct_supports_acme_and_coexists_with_other_reality_inbounds() {
+        let config = toml::from_str::<super::TomlConfig>(r#"
+            [server]
+            [server.acme]
+            domain = "example.com"
+            email = "admin@example.com"
+            [[inbounds]]
+            listen = ["127.0.0.1:443"]
+            protocol = "trojan"
+            password = "secret"
+            flow = "xtls-rprx-direct"
+            acme = true
+            [[inbounds]]
+            listen = ["127.0.0.1:8443"]
+            protocol = "vless"
+            password = "01234567-89ab-cdef-0123-456789abcdef"
+            flow = "xtls-rprx-vision"
+            reality = { dest = "example.com:443", private_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", short_ids = ["01"] }
+        "#).unwrap().to_server_config().expand_inbounds().unwrap();
+        assert!(config[0].enable_direct && config[0].use_acme && !config[0].enable_reality);
+        assert!(config[1].enable_vision && config[1].enable_reality && !config[1].enable_direct);
     }
 
     #[test]

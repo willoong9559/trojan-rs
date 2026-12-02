@@ -440,6 +440,8 @@ mod hash_hs;
 mod limited_cache;
 mod rand;
 pub mod reality;
+/// Explicit opt-in state machines for the legacy XTLS direct flow.
+pub mod legacy_xtls;
 mod record_layer;
 #[cfg(feature = "std")]
 mod stream;

@@ -153,6 +153,16 @@ flow = "xtls-rprx-vision"
 password = "01234567-89ab-cdef-0123-456789abcdef"
 tls = { cert = "/etc/trojan-rs/cert.pem", key = "/etc/trojan-rs/key.pem" }
 
+# 10. Trojan 旧版 XTLS Direct over 内置 ACME
+[[inbounds]]
+tag = "trojan-direct"
+listen = ["0.0.0.0:13443", "[::]:13443"]
+protocol = "trojan"
+transport = "tcp"
+flow = "xtls-rprx-direct"
+password = "direct-strong-password"
+acme = true
+
 [log]
 level = "info"
 ```

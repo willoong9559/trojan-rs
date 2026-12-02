@@ -2,6 +2,7 @@ mod acme;
 mod config;
 mod error;
 mod grpc;
+mod legacy_direct;
 mod logger;
 mod mux;
 mod naiveproxy;
@@ -192,6 +193,7 @@ pub struct Server {
     pub password: [u8; 56],
     pub protocol: config::InboundProtocol,
     pub enable_vision: bool,
+    pub enable_direct: bool,
     pub vless_user_id: Option<[u8; 16]>,
     pub vmess_user_id: Option<[u8; 16]>,
     pub vmess_legacy_authenticator: Option<Arc<vmess::LegacyAuthenticator>>,
@@ -204,6 +206,7 @@ pub struct Server {
     pub grpc_limits: grpc::GrpcLimits,
     connection_limits: ConnectionLimits,
     pub tls_acceptor: Option<TlsAcceptor>,
+    pub legacy_tls_config: Option<Arc<rustls_reality::ServerConfig>>,
     pub acme_tls: Option<acme::AcmeTls>,
     pub reality_acceptor: Option<reality::RealityAcceptor>,
     pub inbound_tag: Option<String>,
@@ -385,6 +388,7 @@ pub enum ErrorCode {
 pub enum TrojanCmd {
     Connect = 1,
     UdpAssociate = 3,
+    Direct = 0xf0,
 }
 
 #[derive(Debug)]
@@ -422,6 +426,7 @@ impl TrojanRequest {
         let cmd = match buf[cursor] {
             1 => TrojanCmd::Connect,
             3 => TrojanCmd::UdpAssociate,
+            0xf0 => TrojanCmd::Direct,
             _ => return Err(anyhow!("Invalid command")),
         };
         cursor += 1;
@@ -615,12 +620,61 @@ async fn process_trojan<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     log::authentication(&peer_addr, true);
 
     match request.cmd {
+        TrojanCmd::Direct => Err(anyhow!("XTLS Direct is not enabled for this inbound")),
         TrojanCmd::Connect => {
             handle_connect(&mut stream, request.addr, request.payload, peer_addr).await
         }
         TrojanCmd::UdpAssociate => {
             udp::handle_udp_associate(stream, request.addr, request.payload, peer_addr).await
         }
+    }
+}
+
+async fn process_legacy_direct<S>(
+    server: Arc<Server>,
+    mut stream: legacy_direct::LegacyDirectTlsStream<S>,
+    peer_addr: String,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    match server.protocol {
+        config::InboundProtocol::Trojan => {
+            let request = read_trojan_request(&mut stream).await?;
+            if request.password != server.password {
+                log_incorrect_credential(server.protocol, server.transport_mode, &peer_addr);
+                return Err(anyhow!("Incorrect password"));
+            }
+            log::authentication(&peer_addr, true);
+            match request.cmd {
+                TrojanCmd::Direct => {
+                    stream.enable_direct();
+                    handle_connect(&mut stream, request.addr, request.payload, peer_addr).await
+                }
+                TrojanCmd::UdpAssociate => {
+                    udp::handle_udp_associate(stream, request.addr, request.payload, peer_addr)
+                        .await
+                }
+                TrojanCmd::Connect => Err(anyhow!("Trojan inbound requires xtls-rprx-direct")),
+            }
+        }
+        config::InboundProtocol::Vless => {
+            let request = read_vless_request(&mut stream).await?;
+            if Some(request.user_id) != server.vless_user_id {
+                log_incorrect_credential(server.protocol, server.transport_mode, &peer_addr);
+                return Err(anyhow!("Incorrect VLESS UUID"));
+            }
+            if request.flow != vless::Flow::Direct || request.command != vless::Command::Tcp {
+                return Err(anyhow!(
+                    "legacy VLESS Direct requires TCP with xtls-rprx-direct"
+                ));
+            }
+            log::authentication(&peer_addr, true);
+            stream.write_all(&request.response_header()).await?;
+            stream.enable_direct();
+            handle_connect(&mut stream, request.addr, request.payload, peer_addr).await
+        }
+        _ => Err(anyhow!("unsupported protocol for legacy Direct")),
     }
 }
 
@@ -639,8 +693,8 @@ async fn process_vless<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 
     log::authentication(&peer_addr, true);
-    if request.flow == vless::Flow::Vision {
-        return Err(anyhow!("VLESS Vision is not enabled for this inbound"));
+    if request.flow != vless::Flow::None {
+        return Err(anyhow!("VLESS flow is not enabled for this inbound"));
     }
     stream.write_all(&request.response_header()).await?;
     match request.command {
@@ -809,6 +863,14 @@ where
     log::authentication(&peer_addr, true);
 
     match request.cmd {
+        TrojanCmd::Direct => {
+            finish_grpc_stream(
+                &mut stream,
+                Err(anyhow!("XTLS Direct is not enabled for this inbound")),
+                &peer_addr,
+            )
+            .await
+        }
         TrojanCmd::Connect => {
             let result = handle_connect(
                 &mut stream,
@@ -847,7 +909,7 @@ where
     }
 
     log::authentication(&peer_addr, true);
-    if request.flow == vless::Flow::Vision {
+    if request.flow != vless::Flow::None {
         return finish_grpc_stream(
             &mut stream,
             Err(anyhow!("VLESS Vision is not enabled for this inbound")),
@@ -1226,6 +1288,7 @@ impl Server {
             TransportMode::NaiveProxy => "NaiveProxy",
         };
         let tls_enabled = server.tls_acceptor.is_some()
+            || server.legacy_tls_config.is_some()
             || server.acme_tls.is_some()
             || server.reality_acceptor.is_some();
         let inbound = server.inbound_tag.as_deref().unwrap_or("legacy").to_owned();
@@ -1235,7 +1298,7 @@ impl Server {
             "reality"
         } else if server.acme_tls.is_some() {
             "acme"
-        } else if server.tls_acceptor.is_some() {
+        } else if server.tls_acceptor.is_some() || server.legacy_tls_config.is_some() {
             "tls"
         } else {
             "none"
@@ -1336,6 +1399,83 @@ impl Server {
                                 Ok(Err(e)) => Err(e),
                                 Err(_) => {
                                     Err(anyhow!("REALITY handshake timeout after 30 seconds"))
+                                }
+                            }
+                        } else if server_clone.enable_direct {
+                            if let Some(ref acme_tls) = server_clone.acme_tls {
+                                let handshake = {
+                                    let _permit = match server_clone
+                                        .connection_limits
+                                        .try_acquire_tls_handshake()
+                                    {
+                                        Some(permit) => permit,
+                                        None => {
+                                            log::warn!(peer = %peer_addr, "Connection rejected: TLS handshake limit reached");
+                                            return;
+                                        }
+                                    };
+                                    tokio::time::timeout(Duration::from_secs(30), async {
+                                        match acme_tls.accept_legacy(stream).await? {
+                                            Some((io, config)) => Ok(Some(
+                                                legacy_direct::LegacyDirectTlsStream::accept(
+                                                    io, config,
+                                                )
+                                                .await?,
+                                            )),
+                                            None => Ok(None),
+                                        }
+                                    })
+                                    .await
+                                };
+                                match handshake {
+                                    Ok(Ok(Some(stream))) => {
+                                        process_legacy_direct(
+                                            server_clone,
+                                            stream,
+                                            peer_addr.clone(),
+                                        )
+                                        .await
+                                    }
+                                    Ok(Ok(None)) => Ok(()),
+                                    Ok(Err(error)) => Err(error),
+                                    Err(_) => Err(anyhow!("legacy ACME TLS handshake timed out")),
+                                }
+                            } else {
+                                let config = server_clone
+                                    .legacy_tls_config
+                                    .as_ref()
+                                    .expect("legacy TLS config validated")
+                                    .clone();
+                                let handshake = {
+                                    let _permit = match server_clone
+                                        .connection_limits
+                                        .try_acquire_tls_handshake()
+                                    {
+                                        Some(permit) => permit,
+                                        None => {
+                                            log::warn!(peer = %peer_addr, "Connection rejected: TLS handshake limit reached");
+                                            return;
+                                        }
+                                    };
+                                    tokio::time::timeout(
+                                        Duration::from_secs(30),
+                                        legacy_direct::LegacyDirectTlsStream::accept(
+                                            stream, config,
+                                        ),
+                                    )
+                                    .await
+                                };
+                                match handshake {
+                                    Ok(Ok(stream)) => {
+                                        process_legacy_direct(
+                                            server_clone,
+                                            stream,
+                                            peer_addr.clone(),
+                                        )
+                                        .await
+                                    }
+                                    Ok(Err(error)) => Err(error.into()),
+                                    Err(_) => Err(anyhow!("legacy TLS handshake timed out")),
                                 }
                             }
                         } else if let Some(ref tls_acceptor) = server_clone.tls_acceptor {
@@ -1597,7 +1737,22 @@ async fn build_server_with_acme(
         None
     };
 
-    let tls_acceptor = if reality.is_some() || config.use_acme {
+    let legacy_tls_config = if config.enable_direct && !config.use_acme {
+        Some(tls::load_legacy_tls_config(
+            config
+                .cert
+                .as_deref()
+                .ok_or_else(|| anyhow!("legacy Direct requires a certificate"))?,
+            config
+                .key
+                .as_deref()
+                .ok_or_else(|| anyhow!("legacy Direct requires a private key"))?,
+            &config.cert_chain,
+        )?)
+    } else {
+        None
+    };
+    let tls_acceptor = if reality.is_some() || config.use_acme || config.enable_direct {
         None
     } else {
         tls::get_tls_acceptor(config.cert, config.key, config.cert_chain, transport_mode)?
@@ -1609,6 +1764,7 @@ async fn build_server_with_acme(
         password,
         protocol,
         enable_vision: config.enable_vision,
+        enable_direct: config.enable_direct,
         vless_user_id,
         vmess_user_id,
         vmess_legacy_authenticator,
@@ -1621,6 +1777,7 @@ async fn build_server_with_acme(
         grpc_limits,
         connection_limits,
         tls_acceptor,
+        legacy_tls_config,
         acme_tls,
         reality_acceptor,
         inbound_tag: config.inbound_tag,
@@ -2118,6 +2275,7 @@ mod tests {
             enable_grpc: false,
             enable_naiveproxy: false,
             enable_vision: false,
+            enable_direct: false,
             naive_username: None,
             ws_host: None,
             ws_path: None,

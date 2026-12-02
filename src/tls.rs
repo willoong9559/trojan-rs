@@ -90,6 +90,51 @@ fn load_certificates(path: &str) -> Result<Vec<CertificateDer<'static>>> {
     }
 }
 
+/// Load certificates for a legacy XTLS listener using the vendored rustls
+/// fork. This remains separate from the normal TLS and REALITY paths.
+pub fn load_legacy_tls_config(
+    cert_path: &str,
+    key_path: &str,
+    cert_chain_paths: &[String],
+) -> Result<Arc<rustls_reality::ServerConfig>> {
+    let mut certs = load_certificates(cert_path)?;
+    for path in cert_chain_paths {
+        certs.extend(load_certificates(path)?);
+    }
+    let bytes =
+        fs::read(key_path).with_context(|| format!("failed to read TLS private key {key_path}"))?;
+    let candidates = if is_pem(&bytes) {
+        let key = rustls_pemfile::private_key(&mut BufReader::new(Cursor::new(bytes)))?
+            .ok_or_else(|| anyhow!("no private key found in {key_path}"))?;
+        vec![key]
+    } else {
+        vec![
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes.clone())),
+            PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(bytes.clone())),
+            PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes)),
+        ]
+    };
+    let provider = Arc::new(rustls_reality::crypto::aws_lc_rs::default_provider());
+    let mut errors = Vec::new();
+    for key in candidates {
+        let config = rustls_reality::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(certs.clone(), key);
+        match config {
+            Ok(mut config) => {
+                config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                return Ok(Arc::new(config));
+            }
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    Err(anyhow!(
+        "failed to parse TLS private key {key_path}: {}",
+        errors.join("; ")
+    ))
+}
+
 fn server_config_with_der_key(
     certs: Vec<CertificateDer<'static>>,
     key_bytes: Vec<u8>,

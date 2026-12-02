@@ -12,6 +12,7 @@ pub const COMMAND_MUX: u8 = 0x03;
 pub enum Flow {
     None,
     Vision,
+    Direct,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +167,7 @@ fn decode_addons(mut bytes: &[u8]) -> Result<Flow> {
                     flow = match value {
                         b"" => Flow::None,
                         b"xtls-rprx-vision" => Flow::Vision,
+                        b"xtls-rprx-direct" => Flow::Direct,
                         _ => return Err(anyhow!("unsupported VLESS flow")),
                     };
                 }
@@ -287,6 +289,14 @@ mod tests {
         let (decoded, _) = Request::decode(&request).unwrap().unwrap();
         assert_eq!(decoded.flow, Flow::Vision);
         assert_eq!(decoded.payload, "payload");
+    }
+
+    #[test]
+    fn parses_legacy_direct_flow() {
+        assert_eq!(
+            super::decode_addons(&[b"\x0a\x10".as_slice(), b"xtls-rprx-direct"].concat()).unwrap(),
+            Flow::Direct
+        );
     }
 
     #[test]
