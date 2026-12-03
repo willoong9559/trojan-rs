@@ -477,6 +477,19 @@ fn chunk_nonce(iv: &[u8; 16], count: &mut u16) -> [u8; 12] {
     nonce
 }
 
+fn validate_options(options: u8) -> Result<()> {
+    if options & OPTION_CHUNK_STREAM == 0 {
+        return Err(anyhow!("VMess without chunk stream is not supported"));
+    }
+    if options & OPTION_AUTHENTICATED_LENGTH != 0 {
+        return Err(anyhow!("VMess authenticated length is not supported"));
+    }
+    if options & OPTION_GLOBAL_PADDING != 0 && options & OPTION_CHUNK_MASKING == 0 {
+        return Err(anyhow!("VMess global padding requires chunk masking"));
+    }
+    Ok(())
+}
+
 pub struct Accepted<S> {
     pub request: Request,
     pub stream: Stream<S>,
@@ -503,12 +516,7 @@ where
     let options = header[34];
     let padding_len = (header[35] >> 4) as usize;
     let security = header[35] & 0x0f;
-    if options & OPTION_CHUNK_STREAM == 0 {
-        return Err(anyhow!("VMess without chunk stream is not supported"));
-    }
-    if options & OPTION_AUTHENTICATED_LENGTH != 0 {
-        return Err(anyhow!("VMess authenticated length is not supported"));
-    }
+    validate_options(options)?;
     let command = match header[37] {
         1 => Command::Tcp,
         2 => Command::Udp,
@@ -650,12 +658,7 @@ where
     let options = header[34];
     let padding_len = (header[35] >> 4) as usize;
     let security = header[35] & 0x0f;
-    if options & OPTION_CHUNK_STREAM == 0 {
-        return Err(anyhow!("VMess without chunk stream is not supported"));
-    }
-    if options & OPTION_AUTHENTICATED_LENGTH != 0 {
-        return Err(anyhow!("VMess authenticated length is not supported"));
-    }
+    validate_options(options)?;
     let command = match header[37] {
         1 => Command::Tcp,
         2 => Command::Udp,
@@ -765,7 +768,7 @@ pub struct Stream<S> {
     global_padding: bool,
     read_stage: ReadStage,
     read_plaintext: Vec<u8>,
-    write_pending: Option<(Vec<u8>, usize)>,
+    write_pending: Option<Vec<u8>>,
     write_offset: usize,
     closing: bool,
     end_sent: bool,
@@ -791,6 +794,7 @@ impl<S> Stream<S> {
         security: u8,
         options: u8,
     ) -> Result<Self> {
+        validate_options(options)?;
         let masked = options & OPTION_CHUNK_MASKING != 0;
         Ok(Self {
             inner,
@@ -1005,6 +1009,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin> Stream<S> {
+    fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while let Some(frame) = &self.write_pending {
+            if self.write_offset == frame.len() {
+                self.write_pending = None;
+                self.write_offset = 0;
+                break;
+            }
+            match Pin::new(&mut self.inner).poll_write(cx, &frame[self.write_offset..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write VMess frame",
+                    )))
+                }
+                Poll::Ready(Ok(length)) => self.write_offset += length,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -1017,83 +1045,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<S> {
                 "VMess stream is shutting down",
             )));
         }
-        if self.write_pending.is_none() {
-            if input.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            let length = cmp::min(input.len(), MAX_UDP_PACKET_SIZE);
-            let frame = self.encode_chunk(&input[..length])?;
-            self.write_pending = Some((frame, length));
-            self.write_offset = 0;
+        if input.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        loop {
-            let (frame_len, pending) = {
-                let (frame, _) = self.write_pending.as_ref().unwrap();
-                (frame.len(), frame[self.write_offset..].to_vec())
-            };
-            if self.write_offset == frame_len {
-                break;
-            }
-            match Pin::new(&mut self.inner).poll_write(cx, &pending) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "failed to write VMess frame",
-                    )))
-                }
-                Poll::Ready(Ok(length)) => self.write_offset += length,
-            }
+        // A frame belongs to the call that accepted its plaintext. Drain it
+        // before accepting another call, which may supply a different buffer.
+        std::task::ready!(self.poll_drain_write(cx))?;
+        let length = cmp::min(input.len(), MAX_UDP_PACKET_SIZE);
+        self.write_pending = Some(self.encode_chunk(&input[..length])?);
+        // Try to send immediately, but report acceptance even when the inner
+        // stream is blocked: the encoded bytes are owned by this stream now.
+        match self.poll_drain_write(cx) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(length)),
         }
-        let written = self.write_pending.as_ref().unwrap().1;
-        self.write_pending = None;
-        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.write_pending.is_some() {
-            return Poll::Pending;
-        }
+        std::task::ready!(self.poll_drain_write(cx))?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.closing = true;
         if !self.end_sent {
-            if self.write_pending.is_none() {
-                let frame = self.encode_chunk(&[])?;
-                self.write_pending = Some((frame, 0));
-                self.write_offset = 0;
-            }
-            loop {
-                let (frame_len, pending) = {
-                    let (frame, _) = self.write_pending.as_ref().unwrap();
-                    (frame.len(), frame[self.write_offset..].to_vec())
-                };
-                if self.write_offset == frame_len {
-                    break;
-                }
-                match Pin::new(&mut self.inner).poll_write(cx, &pending) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "failed to write VMess termination frame",
-                        )))
-                    }
-                    Poll::Ready(Ok(length)) => self.write_offset += length,
-                }
-            }
-            self.write_pending = None;
+            // An accepted data frame must finish before the termination frame.
+            std::task::ready!(self.poll_drain_write(cx))?;
+            self.write_pending = Some(self.encode_chunk(&[])?);
             self.end_sent = true;
         }
-        match Pin::new(&mut self.inner).poll_flush(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
-        }
+        std::task::ready!(self.poll_drain_write(cx))?;
+        std::task::ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -1101,6 +1084,106 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<S> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn stream_pair(
+        capacity: usize,
+    ) -> (
+        Stream<tokio::io::DuplexStream>,
+        Stream<tokio::io::DuplexStream>,
+    ) {
+        let (a, b) = tokio::io::duplex(capacity);
+        let a = Stream::new(
+            a,
+            [1; 16],
+            [2; 16],
+            [3; 16],
+            [4; 16],
+            SECURITY_AES_128_GCM,
+            OPTION_CHUNK_STREAM,
+        )
+        .unwrap();
+        let b = Stream::new(
+            b,
+            [3; 16],
+            [4; 16],
+            [1; 16],
+            [2; 16],
+            SECURITY_AES_128_GCM,
+            OPTION_CHUNK_STREAM,
+        )
+        .unwrap();
+        (a, b)
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_keeps_the_accepted_frame_and_uses_new_input() {
+        let (mut writer, mut reader) = stream_pair(1);
+        assert_eq!(writer.write(b"first").await.unwrap(), 5);
+        // The first frame fills the transport. This write has not accepted
+        // anything, and may be cancelled and retried with another buffer.
+        assert!(futures::poll!(Box::pin(writer.write(b"discarded"))).is_pending());
+        let sending = tokio::spawn(async move {
+            writer.flush().await.unwrap();
+            assert_eq!(writer.write(b"z").await.unwrap(), 1);
+            writer.shutdown().await.unwrap();
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert_eq!(reader.read_packet().await.unwrap().unwrap(), b"first");
+            assert_eq!(reader.read_packet().await.unwrap().unwrap(), b"z");
+            assert!(reader.read_packet().await.unwrap().is_none());
+            assert_eq!(reader.read_counter, 3); // Two data frames and termination.
+            sending.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_pending_data_is_cancellation_safe() {
+        let (mut writer, mut reader) = stream_pair(1);
+        assert_eq!(writer.write(b"data").await.unwrap(), 4);
+        assert!(futures::poll!(Box::pin(writer.shutdown())).is_pending());
+        let sending = tokio::spawn(async move { writer.shutdown().await.unwrap() });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert_eq!(reader.read_packet().await.unwrap().unwrap(), b"data");
+            assert!(reader.read_packet().await.unwrap().is_none());
+            assert_eq!(reader.read_counter, 2); // Data and one termination frame.
+            sending.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn short_write_is_sent_without_explicit_flush() {
+        let (mut writer, mut reader) = stream_pair(64);
+        writer.write_all(b"hello").await.unwrap();
+        let packet = tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_packet())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet, b"hello");
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown_during_termination_does_not_repeat_it() {
+        // A four-byte data frame uses 22 bytes; the termination frame will
+        // partially fit in the single remaining byte.
+        let (mut writer, mut reader) = stream_pair(23);
+        writer.write_all(b"data").await.unwrap();
+        assert!(futures::poll!(Box::pin(writer.shutdown())).is_pending());
+        assert!(writer.end_sent);
+        assert_eq!(reader.read_packet().await.unwrap().unwrap(), b"data");
+        let sending = tokio::spawn(async move { writer.shutdown().await.unwrap() });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert!(reader.read_packet().await.unwrap().is_none());
+            assert_eq!(reader.read_counter, 2);
+            sending.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     fn legacy_request(
         user_id: [u8; 16],
@@ -1249,5 +1332,99 @@ mod tests {
         let accepted = accept(server, user_id, Some(&authenticator)).await.unwrap();
         assert_eq!(accepted.request.command, Command::Mux);
         assert_eq!(accepted.request.addr.to_key(), "v1.mux.cool:0");
+    }
+    #[test]
+    fn validates_global_padding_options() {
+        let stream = OPTION_CHUNK_STREAM;
+        assert!(validate_options(stream).is_ok());
+        assert!(validate_options(stream | OPTION_CHUNK_MASKING).is_ok());
+        assert!(validate_options(stream | OPTION_CHUNK_MASKING | OPTION_GLOBAL_PADDING).is_ok());
+        assert!(validate_options(stream | OPTION_GLOBAL_PADDING).is_err());
+        let (inner, _peer) = tokio::io::duplex(64);
+        assert!(Stream::new(
+            inner,
+            [1; 16],
+            [2; 16],
+            [3; 16],
+            [4; 16],
+            SECURITY_AES_128_GCM,
+            stream | OPTION_GLOBAL_PADDING,
+        )
+        .is_err());
+    }
+    #[tokio::test]
+    async fn malformed_padding_options_are_rejected_in_both_header_formats() {
+        let user_id = *b"0123456789abcdef";
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let options = OPTION_CHUNK_STREAM | OPTION_GLOBAL_PADDING;
+        let mut legacy = legacy_request(user_id, 1, timestamp, [1; 16], [2; 16], 7, false);
+        let key = command_key(&user_id);
+        let iv = legacy_header_iv(timestamp);
+        AesCfb128::new(&key, &iv).decrypt(&mut legacy[16..]);
+        legacy[16 + 34] = options;
+        let checksum_offset = legacy.len() - 4;
+        let checksum = fnv1a(&legacy[16..checksum_offset]).to_be_bytes();
+        legacy[checksum_offset..].copy_from_slice(&checksum);
+        AesCfb128::new(&key, &iv).encrypt(&mut legacy[16..]);
+
+        let mut raw_id = [0u8; 16];
+        raw_id[..8].copy_from_slice(&timestamp.to_be_bytes());
+        raw_id[8..12].copy_from_slice(&[3, 4, 5, 6]);
+        let checksum = crc32(&raw_id[..12]).to_be_bytes();
+        raw_id[12..].copy_from_slice(&checksum);
+        let cipher = Aes128::new_from_slice(&kdf16(&key, &[KDF_AUTH_ID])).unwrap();
+        let mut block = Block::<Aes128>::clone_from_slice(&raw_id);
+        cipher.encrypt_block(&mut block);
+        let auth_id: [u8; 16] = block.into();
+        let connection_nonce = [7u8; 8];
+        let mut header = Vec::new();
+        header.push(1);
+        header.extend_from_slice(&[1u8; 16]);
+        header.extend_from_slice(&[2u8; 16]);
+        header.extend_from_slice(&[7, options, SECURITY_AES_128_GCM, 0, 1]);
+        header.extend_from_slice(&443u16.to_be_bytes());
+        header.push(1);
+        header.extend_from_slice(&[127, 0, 0, 1]);
+        header.extend_from_slice(&fnv1a(&header).to_be_bytes());
+        let len_key = kdf16(&key, &[KDF_HEADER_LEN_KEY, &auth_id, &connection_nonce]);
+        let len_nonce = kdf(&key, &[KDF_HEADER_LEN_NONCE, &auth_id, &connection_nonce]);
+        let header_key = kdf16(&key, &[KDF_HEADER_KEY, &auth_id, &connection_nonce]);
+        let nonce = kdf(&key, &[KDF_HEADER_NONCE, &auth_id, &connection_nonce]);
+        let mut aead = auth_id.to_vec();
+        aead.extend_from_slice(&encrypt_aes_gcm(
+            &len_key,
+            &len_nonce[..12].try_into().unwrap(),
+            &(header.len() as u16).to_be_bytes(),
+            &auth_id,
+        ));
+        aead.extend_from_slice(&connection_nonce);
+        aead.extend_from_slice(&encrypt_aes_gcm(
+            &header_key,
+            &nonce[..12].try_into().unwrap(),
+            &header,
+            &auth_id,
+        ));
+        let authenticator = LegacyAuthenticator::new(user_id, 1);
+        for (request, legacy) in [(legacy, true), (aead, false)] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            client.write_all(&request).await.unwrap();
+            let result = accept(server, user_id, legacy.then_some(&authenticator)).await;
+            let error = match result {
+                Ok(_) => panic!("malformed options accepted"),
+                Err(err) => err,
+            };
+            assert!(error
+                .to_string()
+                .contains("global padding requires chunk masking"));
+            let mut byte = [0];
+            assert_eq!(
+                client.read(&mut byte).await.unwrap(),
+                0,
+                "no response before rejecting malformed options"
+            );
+        }
     }
 }
