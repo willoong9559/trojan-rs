@@ -231,13 +231,19 @@ impl LegacyAuthenticator {
 
     fn match_auth_id(&self, auth_id: &[u8; 16]) -> Result<Option<u64>> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        Ok(self.match_auth_id_at(auth_id, now))
+    }
+
+    fn match_auth_id_at(&self, auth_id: &[u8; 16], now: u64) -> Option<u64> {
         let mut cache = self.cache.lock().expect("legacy VMess auth cache poisoned");
         if cache.hashes.is_empty()
             || now < cache.refreshed_at
             || now - cache.refreshed_at >= LEGACY_AUTH_CACHE_REFRESH_SECS
         {
             let start = now.saturating_sub(AUTH_ID_MAX_TIME_DIFF_SECS);
-            let end = now.saturating_add(AUTH_ID_MAX_TIME_DIFF_SECS);
+            let end = now
+                .saturating_add(AUTH_ID_MAX_TIME_DIFF_SECS)
+                .saturating_add(LEGACY_AUTH_CACHE_REFRESH_SECS - 1);
             let capacity = self.ids.len().saturating_mul(
                 usize::try_from(end.saturating_sub(start).saturating_add(1)).unwrap_or(usize::MAX),
             );
@@ -250,7 +256,11 @@ impl LegacyAuthenticator {
             cache.refreshed_at = now;
             cache.hashes = hashes;
         }
-        Ok(cache.hashes.get(auth_id).copied())
+        cache
+            .hashes
+            .get(auth_id)
+            .copied()
+            .filter(|timestamp| now.abs_diff(*timestamp) <= AUTH_ID_MAX_TIME_DIFF_SECS)
     }
 }
 
@@ -1084,6 +1094,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<S> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn legacy_cache_matches_the_current_time_window() {
+        let id = *b"0123456789abcdef";
+        let auth = LegacyAuthenticator::new(id, 1);
+        let altered = next_alter_id(&id);
+        let lookup = |id: &[u8; 16], timestamp, now| {
+            auth.match_auth_id_at(&legacy_auth_id(id, timestamp), now)
+        };
+
+        assert_eq!(lookup(&id, 880, 1000), Some(880));
+        assert_eq!(lookup(&id, 888, 1009), None);
+        assert_eq!(lookup(&id, 889, 1009), Some(889));
+        assert_eq!(lookup(&altered, 1129, 1009), Some(1129));
+        assert_eq!(lookup(&id, 1130, 1009), None);
+        assert_eq!(lookup(&id, 1130, 1010), Some(1130));
+        assert_eq!(lookup(&id, 870, 990), Some(870));
+        assert_eq!(lookup(&id, 869, 990), None);
+    }
 
     fn stream_pair(
         capacity: usize,
