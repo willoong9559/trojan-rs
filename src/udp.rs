@@ -361,7 +361,7 @@ pub async fn handle_vmess_udp_associate<S: AsyncRead + AsyncWrite + Unpin + Send
     let socket = connect_udp_target(&target).await?;
     log::info!(peer = %peer_addr, "Starting VMess UDP associate");
 
-    let mut udp_read_buf = vec![0_u8; vmess::MAX_UDP_PACKET_SIZE + 1];
+    let mut udp_read_buf = vec![0_u8; u16::MAX as usize];
     let mut last_activity = Instant::now();
     loop {
         let idle_remaining =
@@ -382,8 +382,8 @@ pub async fn handle_vmess_udp_associate<S: AsyncRead + AsyncWrite + Unpin + Send
             },
             received = socket.recv(&mut udp_read_buf) => {
                 let length = received?;
-                if length > vmess::MAX_UDP_PACKET_SIZE {
-                    return Err(anyhow!("VMess UDP response is too large"));
+                if !vmess::udp_response_fits(length, 0) {
+                    continue;
                 }
                 client_stream.write_packet(&udp_read_buf[..length]).await?;
                 last_activity = Instant::now();

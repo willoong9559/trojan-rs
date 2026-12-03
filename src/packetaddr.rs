@@ -60,16 +60,25 @@ fn encode(addr: SocketAddr, data: &[u8]) -> Result<Vec<u8>> {
 }
 
 struct Relay {
-    v4: UdpSocket,
+    v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
     allowed: HashSet<SocketAddr>,
 }
 
 impl Relay {
     async fn new() -> Result<Self> {
+        let v4 = UdpSocket::bind("0.0.0.0:0").await;
+        let v6 = UdpSocket::bind("[::]:0").await;
+        if v4.is_err() && v6.is_err() {
+            bail!(
+                "failed to bind either IPv4 or IPv6 UDP socket: IPv4: {}; IPv6: {}",
+                v4.unwrap_err(),
+                v6.unwrap_err()
+            );
+        }
         Ok(Self {
-            v4: UdpSocket::bind("0.0.0.0:0").await?,
-            v6: UdpSocket::bind("[::]:0").await.ok(),
+            v4: v4.ok(),
+            v6: v6.ok(),
             allowed: HashSet::new(),
         })
     }
@@ -81,11 +90,12 @@ impl Relay {
             bail!("packetaddr destination limit reached");
         }
         let socket = if addr.is_ipv4() {
-            &self.v4
+            self.v4.as_ref()
         } else {
-            self.v6
-                .as_ref()
-                .ok_or_else(|| anyhow!("IPv6 UDP unavailable"))?
+            self.v6.as_ref()
+        };
+        let Some(socket) = socket else {
+            return Ok(());
         };
         socket.send_to(payload, addr).await?;
         self.allowed.insert(addr);
@@ -93,15 +103,20 @@ impl Relay {
     }
 
     async fn recv(&self, buf4: &mut [u8], buf6: &mut [u8]) -> Result<(usize, SocketAddr, bool)> {
-        match &self.v6 {
-            Some(v6) => Ok(tokio::select! {
-                value = self.v4.recv_from(buf4) => { let (n, addr) = value?; (n, addr, false) },
+        match (&self.v4, &self.v6) {
+            (Some(v4), Some(v6)) => Ok(tokio::select! {
+                value = v4.recv_from(buf4) => { let (n, addr) = value?; (n, addr, false) },
                 value = v6.recv_from(buf6) => { let (n, addr) = value?; (n, addr, true) }
             }),
-            None => {
-                let (n, addr) = self.v4.recv_from(buf4).await?;
+            (Some(v4), None) => {
+                let (n, addr) = v4.recv_from(buf4).await?;
                 Ok((n, addr, false))
             }
+            (None, Some(v6)) => {
+                let (n, addr) = v6.recv_from(buf6).await?;
+                Ok((n, addr, true))
+            }
+            (None, None) => Err(anyhow!("no UDP socket available")),
         }
     }
 }
@@ -180,6 +195,8 @@ where
             received = relay.recv(&mut buf4, &mut buf6) => {
                 let (len, addr, is_v6) = received?;
                 if !relay.allowed.contains(&addr) { continue; }
+                let header_len = if is_v6 { 19 } else { 7 };
+                if !vmess::udp_response_fits(len, header_len) { continue; }
                 let packet = encode(addr, if is_v6 { &buf6[..len] } else { &buf4[..len] })?;
                 stream.write_packet(&packet).await?;
             }
@@ -203,6 +220,54 @@ mod tests {
             assert_eq!(payload, b"abc");
         }
         assert!(decode(&[2, 1, 2]).is_err());
+    }
+
+    #[tokio::test]
+    async fn relay_operates_with_only_one_address_family() {
+        for ipv6 in [false, true] {
+            let bind = if ipv6 { "[::1]:0" } else { "127.0.0.1:0" };
+            let Ok(socket) = UdpSocket::bind(bind).await else {
+                if ipv6 {
+                    continue;
+                }
+                panic!("IPv4 loopback unavailable");
+            };
+            let peer = UdpSocket::bind(bind).await.unwrap();
+            let mut relay = Relay {
+                v4: if ipv6 { None } else { Some(socket) },
+                v6: None,
+                allowed: HashSet::new(),
+            };
+            if ipv6 {
+                relay.v6 = Some(UdpSocket::bind(bind).await.unwrap());
+            }
+            let unavailable: SocketAddr = if ipv6 { "127.0.0.1:9" } else { "[::1]:9" }
+                .parse()
+                .unwrap();
+            relay
+                .send(&encode(unavailable, b"ignored").unwrap())
+                .await
+                .unwrap();
+            let addr = peer.local_addr().unwrap();
+            relay
+                .send(&encode(addr, b"request").unwrap())
+                .await
+                .unwrap();
+            let mut buf = [0; 64];
+            let (n, source) = peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"request");
+            peer.send_to(b"response", source).await.unwrap();
+            let mut buf4 = [0; 64];
+            let mut buf6 = [0; 64];
+            let (n, source, is_v6) =
+                tokio::time::timeout(Duration::from_secs(2), relay.recv(&mut buf4, &mut buf6))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(source, addr);
+            assert_eq!(is_v6, ipv6);
+            assert_eq!(if ipv6 { &buf6[..n] } else { &buf4[..n] }, b"response");
+        }
     }
 
     #[tokio::test]

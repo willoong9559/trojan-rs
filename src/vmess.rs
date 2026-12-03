@@ -39,6 +39,9 @@ const MAX_CHUNK_LEN: usize = 16 * 1024;
 /// Largest UDP datagram which fits in one VMess standard-format record after
 /// accounting for AEAD authentication data and optional global padding.
 pub const MAX_UDP_PACKET_SIZE: usize = MAX_CHUNK_LEN - 16 - 63;
+pub fn udp_response_fits(payload_len: usize, address_len: usize) -> bool {
+    payload_len <= MAX_UDP_PACKET_SIZE.saturating_sub(address_len)
+}
 const AUTH_ID_MAX_TIME_DIFF_SECS: u64 = 120;
 const LEGACY_AUTH_CACHE_REFRESH_SECS: u64 = 10;
 pub const MAX_LEGACY_ALTER_ID: u16 = 256;
@@ -1096,6 +1099,14 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
+    fn udp_response_limit_accounts_for_address_header() {
+        for header in [0, 7, 19] {
+            assert!(udp_response_fits(MAX_UDP_PACKET_SIZE - header, header));
+            assert!(!udp_response_fits(MAX_UDP_PACKET_SIZE - header + 1, header));
+        }
+    }
+
+    #[test]
     fn legacy_cache_matches_the_current_time_window() {
         let id = *b"0123456789abcdef";
         let auth = LegacyAuthenticator::new(id, 1);
@@ -1142,6 +1153,75 @@ mod tests {
         )
         .unwrap();
         (a, b)
+    }
+
+    #[tokio::test]
+    async fn udp_response_session_survives_with_large_datagrams_when_supported() {
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let (mut client, server) = stream_pair(65536);
+        let task = tokio::spawn(crate::udp::handle_vmess_udp_associate(
+            server,
+            socks5::Address::IPv4([127, 0, 0, 1], port),
+            "test".into(),
+        ));
+        client.write_packet(b"request").await.unwrap();
+        let mut buf = [0; 64];
+        let (_, source) = target.recv_from(&mut buf).await.unwrap();
+        if let Err(error) = target
+            .send_to(&vec![0; MAX_UDP_PACKET_SIZE + 1], source)
+            .await
+        {
+            assert!(
+                matches!(error.raw_os_error(), Some(40 | 90 | 10040)),
+                "{error}"
+            );
+        }
+        target.send_to(b"response", source).await.unwrap();
+        let packet = tokio::time::timeout(std::time::Duration::from_secs(2), client.read_packet())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet, b"response");
+        client.shutdown().await.unwrap();
+        assert!(client.read_packet().await.unwrap().is_none());
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn packetaddr_session_survives_with_large_datagrams_when_supported() {
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = target.local_addr().unwrap();
+        let (mut client, server) = stream_pair(65536);
+        let task = tokio::spawn(crate::packetaddr::handle_vmess_udp(server, "test".into()));
+        let mut packet = vec![1, 127, 0, 0, 1];
+        packet.extend_from_slice(&addr.port().to_be_bytes());
+        packet.extend_from_slice(b"request");
+        client.write_packet(&packet).await.unwrap();
+        let mut buf = [0; 64];
+        let (_, source) = target.recv_from(&mut buf).await.unwrap();
+        if let Err(error) = target
+            .send_to(&vec![0; MAX_UDP_PACKET_SIZE - 7 + 1], source)
+            .await
+        {
+            assert!(
+                matches!(error.raw_os_error(), Some(40 | 90 | 10040)),
+                "{error}"
+            );
+        }
+        target.send_to(b"response", source).await.unwrap();
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(2), client.read_packet())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert_eq!(&response[..7], &packet[..7]);
+        assert_eq!(&response[7..], b"response");
+        client.shutdown().await.unwrap();
+        assert!(client.read_packet().await.unwrap().is_none());
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
