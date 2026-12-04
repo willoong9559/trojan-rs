@@ -1,12 +1,14 @@
+use crate::connection::handle_connect;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{log, mux, packetaddr, udp, vision, vless, Server, TransportMode};
-use crate::{finish_grpc_stream, handle_connect, is_packetaddr, log_incorrect_credential};
-use crate::{BUF_SIZE, REQUEST_HEADER_TIMEOUT_SECS};
+use super::{finish_grpc_stream, is_packetaddr, log_incorrect_credential};
+use super::{BUF_SIZE, REQUEST_HEADER_TIMEOUT_SECS};
+use crate::server::{Server, TransportMode};
+use crate::{log, mux, packetaddr, udp, vision, vless};
 
 pub(crate) async fn process_vless<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     server: Arc<Server>,

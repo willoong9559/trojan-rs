@@ -125,14 +125,6 @@ fn sort_addrs_for_happy_eyeballs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     result
 }
 
-// SOCKS5 Address types
-#[derive(Debug, Clone, Copy)]
-pub enum _AddressType {
-    IPv4 = 1,
-    FQDN = 3,
-    IPv6 = 4,
-}
-
 // SOCKS5 Address
 #[derive(Debug, Clone)]
 pub enum Address {
@@ -201,12 +193,6 @@ impl Address {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("Failed to resolve address"))
-    }
-
-    // For UDP associations, we don't use the target address as the key
-    // Instead, we could use connection info or just create unique sockets
-    pub fn to_association_key(&self, client_info: &str) -> String {
-        format!("{}_{}", client_info, self.to_key())
     }
 
     pub fn to_key(&self) -> String {

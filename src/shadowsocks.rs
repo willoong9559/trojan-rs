@@ -16,7 +16,7 @@ use tokio::{
     time::{timeout, Duration},
 };
 
-use crate::{connect_first_available, logger::log, socks5::Address};
+use crate::{connection::connect_first_available, logger::log, socks5::Address};
 
 const AEAD_TAG_LEN: usize = 16;
 const MAX_AEAD_CHUNK_LEN: usize = 0x3fff;

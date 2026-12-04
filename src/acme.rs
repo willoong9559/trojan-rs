@@ -13,7 +13,7 @@ use tokio_rustls_acme::{caches::DirCache, AcmeAcceptor, AcmeConfig};
 
 use crate::config::AcmeSettings;
 use crate::logger::log;
-use crate::TransportMode;
+use crate::server::TransportMode;
 
 const TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 30;
 // Capture a complete ClientHello and any read-ahead without permitting an
@@ -251,12 +251,6 @@ pub struct ReplayIo<S> {
     inner: S,
     recorded: bytes::Bytes,
     offset: usize,
-}
-
-impl<S> ReplayIo<S> {
-    pub fn get_mut(&mut self) -> &mut S {
-        &mut self.inner
-    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for ReplayIo<S> {

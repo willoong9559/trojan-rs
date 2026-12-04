@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
 
 use crate::logger::log;
-use crate::TransportMode;
+use crate::server::TransportMode;
 
 pub fn get_tls_acceptor(
     cert_path: Option<String>,
@@ -180,7 +180,7 @@ fn is_pem(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{get_tls_acceptor, is_pem, server_config_with_der_key};
-    use crate::TransportMode;
+    use crate::server::TransportMode;
 
     #[test]
     fn detects_pem_after_leading_whitespace() {

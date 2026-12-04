@@ -1,7 +1,7 @@
-use crate::{
-    config, finish_grpc_stream, handle_connect, log, log_incorrect_credential, socks5, udp, Server,
-    TransportMode, BUF_SIZE, REQUEST_HEADER_TIMEOUT_SECS,
-};
+use super::{finish_grpc_stream, log_incorrect_credential, BUF_SIZE, REQUEST_HEADER_TIMEOUT_SECS};
+use crate::connection::handle_connect;
+use crate::server::{Server, TransportMode};
+use crate::{config, log, socks5, udp};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use std::sync::Arc;

@@ -267,7 +267,7 @@ async fn run_session(
 ) -> Result<()> {
     let addresses = target.resolve_socket_addrs().await?;
     if network == 1 {
-        let (socket, _) = crate::connect_first_available(&peer, &addresses).await?;
+        let (socket, _) = crate::connection::connect_first_available(&peer, &addresses).await?;
         let (mut reader, mut writer) = socket.into_split();
         let mut buf = vec![0; 16 * 1024];
         loop {

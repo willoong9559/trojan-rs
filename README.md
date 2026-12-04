@@ -172,6 +172,7 @@ level = "info"
 ## 文档
 
 - [配置与部署](docs/configuration.md)：入口协议和传输、证书与 ACME、REALITY 密钥以及热加载说明。
+- [代码结构](docs/architecture.md)：模块职责与主要连接处理流程。
 
 ## 许可证
 

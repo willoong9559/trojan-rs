@@ -1,13 +1,13 @@
+use crate::connection::handle_connect;
 use std::{sync::Arc, time::Duration};
 
+use super::{finish_grpc_stream, is_packetaddr, REQUEST_HEADER_TIMEOUT_SECS};
+use crate::server::Server;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::{
-    finish_grpc_stream, handle_connect, is_packetaddr, logger::log, mux, packetaddr, udp, vmess,
-    Server, REQUEST_HEADER_TIMEOUT_SECS,
-};
+use crate::{logger::log, mux, packetaddr, udp, vmess};
 
 pub(crate) async fn accept_vmess_with_timeout<S>(
     stream: S,
