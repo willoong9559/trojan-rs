@@ -2,6 +2,7 @@ mod acme;
 mod config;
 mod error;
 mod grpc;
+mod handlers;
 mod legacy_direct;
 mod logger;
 mod mux;
@@ -25,6 +26,13 @@ mod vless;
 mod vmess;
 mod ws;
 
+use handlers::trojan::{process_grpc_trojan, process_trojan, read_trojan_request, TrojanCmd};
+use handlers::vless::{
+    process_grpc_vless, process_vless, process_vless_vision, read_vless_request,
+};
+#[cfg(test)]
+use handlers::vmess::accept_vmess_with_timeout;
+use handlers::vmess::{process_grpc_vmess, process_vmess};
 use logger::log;
 
 use anyhow::{anyhow, Result};
@@ -37,7 +45,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
@@ -384,124 +392,6 @@ pub enum ErrorCode {
     MoreData = 4,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum TrojanCmd {
-    Connect = 1,
-    UdpAssociate = 3,
-    Direct = 0xf0,
-}
-
-#[derive(Debug)]
-pub struct TrojanRequest {
-    pub password: [u8; 56],
-    pub cmd: TrojanCmd,
-    pub addr: socks5::Address,
-    pub payload: Bytes,
-}
-
-impl TrojanRequest {
-    pub fn decode(buf: &[u8]) -> Result<Option<(Self, usize)>> {
-        // Minimum bytes required up to ATYP field: password(56) + CRLF(2) + cmd(1) + atyp(1)
-        if buf.len() < 60 {
-            return Ok(None);
-        }
-
-        let mut cursor = 0;
-
-        let mut password = [0u8; 56];
-        password.copy_from_slice(&buf[cursor..cursor + 56]);
-        cursor += 56;
-
-        if buf.len() < cursor + 2 {
-            return Ok(None);
-        }
-        if buf[cursor] != b'\r' || buf[cursor + 1] != b'\n' {
-            return Err(anyhow!("Invalid CRLF after password"));
-        }
-        cursor += 2;
-
-        if buf.len() <= cursor {
-            return Ok(None);
-        }
-        let cmd = match buf[cursor] {
-            1 => TrojanCmd::Connect,
-            3 => TrojanCmd::UdpAssociate,
-            0xf0 => TrojanCmd::Direct,
-            _ => return Err(anyhow!("Invalid command")),
-        };
-        cursor += 1;
-
-        if buf.len() <= cursor {
-            return Ok(None);
-        }
-        let atyp = buf[cursor];
-        cursor += 1;
-
-        let addr = match atyp {
-            1 => {
-                if buf.len() < cursor + 6 {
-                    return Ok(None);
-                }
-                let mut ip = [0u8; 4];
-                ip.copy_from_slice(&buf[cursor..cursor + 4]);
-                cursor += 4;
-                let port = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
-                cursor += 2;
-                socks5::Address::IPv4(ip, port)
-            }
-            3 => {
-                if buf.len() <= cursor {
-                    return Ok(None);
-                }
-                let domain_len = buf[cursor] as usize;
-                cursor += 1;
-                if buf.len() < cursor + domain_len + 2 {
-                    return Ok(None);
-                }
-                let domain = std::str::from_utf8(&buf[cursor..cursor + domain_len])
-                    .map_err(|e| anyhow!("Invalid UTF-8 domain: {}", e))?
-                    .to_string();
-                cursor += domain_len;
-                let port = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
-                cursor += 2;
-                socks5::Address::Domain(domain, port)
-            }
-            4 => {
-                if buf.len() < cursor + 18 {
-                    return Ok(None);
-                }
-                let mut ip = [0u8; 16];
-                ip.copy_from_slice(&buf[cursor..cursor + 16]);
-                cursor += 16;
-                let port = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
-                cursor += 2;
-                socks5::Address::IPv6(ip, port)
-            }
-            _ => return Err(anyhow!("Invalid address type")),
-        };
-
-        if buf.len() < cursor + 2 {
-            return Ok(None);
-        }
-        if buf[cursor] != b'\r' || buf[cursor + 1] != b'\n' {
-            return Err(anyhow!("Invalid CRLF after address"));
-        }
-        cursor += 2;
-
-        let payload = Bytes::copy_from_slice(&buf[cursor..]);
-
-        Ok(Some((
-            TrojanRequest {
-                password,
-                cmd,
-                addr,
-                payload,
-            },
-            cursor,
-        )))
-    }
-}
-
 async fn handle_connection<S>(server: Arc<Server>, stream: S, peer_addr: String) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -523,111 +413,8 @@ where
     }
 }
 
-async fn accept_vmess_with_timeout<S>(
-    stream: S,
-    user_id: [u8; 16],
-    legacy_authenticator: Option<&vmess::LegacyAuthenticator>,
-    timeout_duration: Duration,
-) -> Result<vmess::Accepted<S>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    tokio::time::timeout(
-        timeout_duration,
-        vmess::accept(stream, user_id, legacy_authenticator),
-    )
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "Timed out waiting for VMess request header after {} seconds",
-            timeout_duration.as_secs()
-        )
-    })?
-}
-
-async fn accept_vmess<S>(
-    stream: S,
-    user_id: [u8; 16],
-    legacy_authenticator: Option<&vmess::LegacyAuthenticator>,
-) -> Result<vmess::Accepted<S>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    accept_vmess_with_timeout(
-        stream,
-        user_id,
-        legacy_authenticator,
-        Duration::from_secs(REQUEST_HEADER_TIMEOUT_SECS),
-    )
-    .await
-}
-
 fn is_packetaddr(addr: &socks5::Address, magic: &str) -> bool {
     matches!(addr, socks5::Address::Domain(host, 0) if host.eq_ignore_ascii_case(magic))
-}
-
-async fn process_vmess<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    server: Arc<Server>,
-    stream: S,
-    peer_addr: String,
-) -> Result<()> {
-    let user_id = server
-        .vmess_user_id
-        .ok_or_else(|| anyhow!("VMess inbound has no configured UUID"))?;
-    let mut accepted = accept_vmess(
-        stream,
-        user_id,
-        server.vmess_legacy_authenticator.as_deref(),
-    )
-    .await?;
-    log::authentication(&peer_addr, true);
-    match accepted.request.command {
-        vmess::Command::Tcp if is_packetaddr(&accepted.request.addr, packetaddr::STREAM_MAGIC) => {
-            packetaddr::handle_stream(accepted.stream, Bytes::new(), peer_addr).await
-        }
-        vmess::Command::Tcp => {
-            handle_connect(
-                &mut accepted.stream,
-                accepted.request.addr,
-                Bytes::new(),
-                peer_addr,
-            )
-            .await
-        }
-        vmess::Command::Udp if is_packetaddr(&accepted.request.addr, packetaddr::PACKET_MAGIC) => {
-            packetaddr::handle_vmess_udp(accepted.stream, peer_addr).await
-        }
-        vmess::Command::Udp => {
-            udp::handle_vmess_udp_associate(accepted.stream, accepted.request.addr, peer_addr).await
-        }
-        vmess::Command::Mux => mux::handle(accepted.stream, Bytes::new(), peer_addr).await,
-    }
-}
-
-async fn process_trojan<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    server: Arc<Server>,
-    mut stream: S,
-    peer_addr: String,
-) -> Result<()> {
-    let request = read_trojan_request(&mut stream).await?;
-
-    // 验证密码
-    if request.password != server.password {
-        log_incorrect_credential(server.protocol, server.transport_mode, &peer_addr);
-        return Err(anyhow!("Incorrect password"));
-    }
-
-    log::authentication(&peer_addr, true);
-
-    match request.cmd {
-        TrojanCmd::Direct => Err(anyhow!("XTLS Direct is not enabled for this inbound")),
-        TrojanCmd::Connect => {
-            handle_connect(&mut stream, request.addr, request.payload, peer_addr).await
-        }
-        TrojanCmd::UdpAssociate => {
-            udp::handle_udp_associate(stream, request.addr, request.payload, peer_addr).await
-        }
-    }
 }
 
 async fn process_legacy_direct<S>(
@@ -678,105 +465,6 @@ where
     }
 }
 
-async fn process_vless<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    server: Arc<Server>,
-    mut stream: S,
-    peer_addr: String,
-) -> Result<()> {
-    let request = read_vless_request(&mut stream).await?;
-    let user_id = server
-        .vless_user_id
-        .ok_or_else(|| anyhow!("VLESS inbound has no configured UUID"))?;
-    if request.user_id != user_id {
-        log_incorrect_credential(server.protocol, server.transport_mode, &peer_addr);
-        return Err(anyhow!("Incorrect VLESS UUID"));
-    }
-
-    log::authentication(&peer_addr, true);
-    if request.flow != vless::Flow::None {
-        return Err(anyhow!("VLESS flow is not enabled for this inbound"));
-    }
-    stream.write_all(&request.response_header()).await?;
-    match request.command {
-        vless::Command::Tcp if is_packetaddr(&request.addr, packetaddr::STREAM_MAGIC) => {
-            packetaddr::handle_stream(stream, request.payload, peer_addr).await
-        }
-        vless::Command::Tcp => {
-            handle_connect(&mut stream, request.addr, request.payload, peer_addr).await
-        }
-        vless::Command::Udp if is_packetaddr(&request.addr, packetaddr::PACKET_MAGIC) => {
-            packetaddr::handle_stream(stream, request.payload, peer_addr).await
-        }
-        vless::Command::Udp => {
-            udp::handle_vless_udp_associate(stream, request.addr, request.payload, peer_addr).await
-        }
-        vless::Command::Mux => mux::handle(stream, request.payload, peer_addr).await,
-    }
-}
-
-/// Handles native VLESS over a TLS transport capable of switching its read
-/// side to the underlying connection after Vision's direct marker.
-async fn process_vless_vision<S>(
-    server: Arc<Server>,
-    mut stream: S,
-    peer_addr: String,
-    tls13: bool,
-) -> Result<()>
-where
-    S: vision::VisionSwitch + AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let request = read_vless_request(&mut stream).await?;
-    let user_id = server
-        .vless_user_id
-        .ok_or_else(|| anyhow!("VLESS inbound has no configured UUID"))?;
-    if request.user_id != user_id {
-        log_incorrect_credential(server.protocol, server.transport_mode, &peer_addr);
-        return Err(anyhow!("Incorrect VLESS UUID"));
-    }
-    log::authentication(&peer_addr, true);
-
-    if request.flow != vless::Flow::Vision {
-        return Err(anyhow!("VLESS inbound requires xtls-rprx-vision flow"));
-    }
-    if request.flow == vless::Flow::Vision {
-        if !tls13 {
-            return Err(anyhow!("VLESS Vision requires TLS 1.3"));
-        }
-        if request.command == vless::Command::Udp {
-            return Err(anyhow!("VLESS Vision does not support native UDP"));
-        }
-        stream.write_all(&request.response_header()).await?;
-        let mut stream = vision::VisionStream::new(stream, user_id, request.payload);
-        return match request.command {
-            vless::Command::Tcp if is_packetaddr(&request.addr, packetaddr::STREAM_MAGIC) => {
-                packetaddr::handle_stream(stream, Bytes::new(), peer_addr).await
-            }
-            vless::Command::Tcp => {
-                handle_connect(&mut stream, request.addr, Bytes::new(), peer_addr).await
-            }
-            vless::Command::Mux => mux::handle_vision(stream, Bytes::new(), peer_addr).await,
-            vless::Command::Udp => unreachable!(),
-        };
-    }
-
-    stream.write_all(&request.response_header()).await?;
-    match request.command {
-        vless::Command::Tcp if is_packetaddr(&request.addr, packetaddr::STREAM_MAGIC) => {
-            packetaddr::handle_stream(stream, request.payload, peer_addr).await
-        }
-        vless::Command::Tcp => {
-            handle_connect(&mut stream, request.addr, request.payload, peer_addr).await
-        }
-        vless::Command::Udp if is_packetaddr(&request.addr, packetaddr::PACKET_MAGIC) => {
-            packetaddr::handle_stream(stream, request.payload, peer_addr).await
-        }
-        vless::Command::Udp => {
-            udp::handle_vless_udp_associate(stream, request.addr, request.payload, peer_addr).await
-        }
-        vless::Command::Mux => mux::handle(stream, request.payload, peer_addr).await,
-    }
-}
-
 async fn process_grpc_stream<S>(server: Arc<Server>, stream: S, peer_addr: String) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -798,150 +486,6 @@ where
     }
 }
 
-async fn process_grpc_vmess<S>(server: Arc<Server>, stream: S, peer_addr: String) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let user_id = server
-        .vmess_user_id
-        .ok_or_else(|| anyhow!("VMess inbound has no configured UUID"))?;
-    let accepted = match accept_vmess(
-        stream,
-        user_id,
-        server.vmess_legacy_authenticator.as_deref(),
-    )
-    .await
-    {
-        Ok(accepted) => accepted,
-        Err(error) => return Err(error),
-    };
-    log::authentication(&peer_addr, true);
-    match accepted.request.command {
-        vmess::Command::Tcp if is_packetaddr(&accepted.request.addr, packetaddr::STREAM_MAGIC) => {
-            packetaddr::handle_stream(accepted.stream, Bytes::new(), peer_addr).await
-        }
-        vmess::Command::Tcp => {
-            let mut stream = accepted.stream;
-            let result = handle_connect(
-                &mut stream,
-                accepted.request.addr,
-                Bytes::new(),
-                peer_addr.clone(),
-            )
-            .await;
-            finish_grpc_stream(&mut stream, result, &peer_addr).await
-        }
-        vmess::Command::Udp if is_packetaddr(&accepted.request.addr, packetaddr::PACKET_MAGIC) => {
-            packetaddr::handle_vmess_udp(accepted.stream, peer_addr).await
-        }
-        vmess::Command::Udp => {
-            udp::handle_vmess_udp_associate(accepted.stream, accepted.request.addr, peer_addr).await
-        }
-        vmess::Command::Mux => mux::handle(accepted.stream, Bytes::new(), peer_addr).await,
-    }
-}
-
-async fn process_grpc_trojan<S>(password: [u8; 56], mut stream: S, peer_addr: String) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let request = match read_trojan_request(&mut stream).await {
-        Ok(request) => request,
-        Err(e) => return finish_grpc_stream(&mut stream, Err(e), &peer_addr).await,
-    };
-
-    if request.password != password {
-        log_incorrect_credential(
-            config::InboundProtocol::Trojan,
-            TransportMode::Grpc,
-            &peer_addr,
-        );
-        return finish_grpc_stream(&mut stream, Err(anyhow!("Incorrect password")), &peer_addr)
-            .await;
-    }
-
-    log::authentication(&peer_addr, true);
-
-    match request.cmd {
-        TrojanCmd::Direct => {
-            finish_grpc_stream(
-                &mut stream,
-                Err(anyhow!("XTLS Direct is not enabled for this inbound")),
-                &peer_addr,
-            )
-            .await
-        }
-        TrojanCmd::Connect => {
-            let result = handle_connect(
-                &mut stream,
-                request.addr,
-                request.payload,
-                peer_addr.clone(),
-            )
-            .await;
-            finish_grpc_stream(&mut stream, result, &peer_addr).await
-        }
-        TrojanCmd::UdpAssociate => {
-            udp::handle_udp_associate(stream, request.addr, request.payload, peer_addr).await
-        }
-    }
-}
-
-async fn process_grpc_vless<S>(server: Arc<Server>, mut stream: S, peer_addr: String) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let request = match read_vless_request(&mut stream).await {
-        Ok(request) => request,
-        Err(error) => return finish_grpc_stream(&mut stream, Err(error), &peer_addr).await,
-    };
-    let user_id = server
-        .vless_user_id
-        .ok_or_else(|| anyhow!("VLESS inbound has no configured UUID"))?;
-    if request.user_id != user_id {
-        log_incorrect_credential(server.protocol, TransportMode::Grpc, &peer_addr);
-        return finish_grpc_stream(
-            &mut stream,
-            Err(anyhow!("Incorrect VLESS UUID")),
-            &peer_addr,
-        )
-        .await;
-    }
-
-    log::authentication(&peer_addr, true);
-    if request.flow != vless::Flow::None {
-        return finish_grpc_stream(
-            &mut stream,
-            Err(anyhow!("VLESS Vision is not enabled for this inbound")),
-            &peer_addr,
-        )
-        .await;
-    }
-    stream.write_all(&request.response_header()).await?;
-    match request.command {
-        vless::Command::Tcp if is_packetaddr(&request.addr, packetaddr::STREAM_MAGIC) => {
-            packetaddr::handle_stream(stream, request.payload, peer_addr).await
-        }
-        vless::Command::Tcp => {
-            let result = handle_connect(
-                &mut stream,
-                request.addr,
-                request.payload,
-                peer_addr.clone(),
-            )
-            .await;
-            finish_grpc_stream(&mut stream, result, &peer_addr).await
-        }
-        vless::Command::Udp if is_packetaddr(&request.addr, packetaddr::PACKET_MAGIC) => {
-            packetaddr::handle_stream(stream, request.payload, peer_addr).await
-        }
-        vless::Command::Udp => {
-            udp::handle_vless_udp_associate(stream, request.addr, request.payload, peer_addr).await
-        }
-        vless::Command::Mux => mux::handle(stream, request.payload, peer_addr).await,
-    }
-}
-
 async fn finish_grpc_stream<S>(stream: &mut S, result: Result<()>, peer_addr: &str) -> Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -960,89 +504,6 @@ where
             Err(original)
         }
     }
-}
-
-async fn read_trojan_request<S>(stream: &mut S) -> Result<TrojanRequest>
-where
-    S: AsyncRead + Unpin,
-{
-    tokio::time::timeout(
-        tokio::time::Duration::from_secs(REQUEST_HEADER_TIMEOUT_SECS),
-        async {
-            let mut read_buf = vec![0u8; BUF_SIZE];
-            let mut server_buffer = Vec::with_capacity(BUF_SIZE);
-
-            loop {
-                if server_buffer.len() >= BUF_SIZE {
-                    return Err(anyhow!("Trojan request exceeds maximum buffer size"));
-                }
-
-                let remaining = BUF_SIZE - server_buffer.len();
-                let read_size = remaining.min(read_buf.len());
-                let n = stream.read(&mut read_buf[..read_size]).await?;
-
-                if n == 0 {
-                    if server_buffer.is_empty() {
-                        return Err(anyhow!("Connection closed before receiving request"));
-                    }
-                    return Err(anyhow!(
-                        "Connection closed before receiving complete request"
-                    ));
-                }
-
-                server_buffer.extend_from_slice(&read_buf[..n]);
-
-                if let Some((request, _consumed)) = TrojanRequest::decode(&server_buffer)? {
-                    break Ok(request);
-                }
-            }
-        },
-    )
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "Timed out waiting for Trojan request header after {} seconds",
-            REQUEST_HEADER_TIMEOUT_SECS
-        )
-    })?
-}
-
-async fn read_vless_request<S>(stream: &mut S) -> Result<vless::Request>
-where
-    S: AsyncRead + Unpin,
-{
-    tokio::time::timeout(
-        tokio::time::Duration::from_secs(REQUEST_HEADER_TIMEOUT_SECS),
-        async {
-            let mut read_buf = vec![0u8; BUF_SIZE];
-            let mut server_buffer = Vec::with_capacity(BUF_SIZE);
-
-            loop {
-                if server_buffer.len() >= BUF_SIZE {
-                    return Err(anyhow!("VLESS request exceeds maximum buffer size"));
-                }
-                let remaining = BUF_SIZE - server_buffer.len();
-                let read_len = remaining.min(read_buf.len());
-                let n = stream.read(&mut read_buf[..read_len]).await?;
-                if n == 0 {
-                    return Err(anyhow!(
-                        "Connection closed before receiving complete VLESS request"
-                    ));
-                }
-                server_buffer.extend_from_slice(&read_buf[..n]);
-                if let Some((request, _consumed)) = vless::Request::decode(&server_buffer)? {
-                    break Ok(request);
-                }
-            }
-        },
-    )
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "Timed out waiting for VLESS request header after {} seconds",
-            REQUEST_HEADER_TIMEOUT_SECS
-        )
-    })?
 }
 
 fn log_incorrect_credential(
