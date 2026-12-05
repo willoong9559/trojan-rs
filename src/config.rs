@@ -5,7 +5,7 @@ use std::{fs, net::SocketAddr, path::Path};
 
 use crate::grpc::{
     GrpcLimits, DEFAULT_GRPC_MAX_CONCURRENT_STREAMS, DEFAULT_GRPC_MAX_INBOUND_HUNK_BYTES,
-    DEFAULT_GRPC_MAX_READ_BUFFER_BYTES, MAX_FRAME_SIZE,
+    DEFAULT_GRPC_MAX_READ_BUFFER_BYTES, DEFAULT_GRPC_MAX_SEND_QUEUE_BYTES, MAX_FRAME_SIZE,
 };
 use crate::outbound::OutboundPolicySettings;
 
@@ -158,6 +158,9 @@ pub struct ServerConfig {
 
     #[arg(skip)]
     pub grpc_max_inbound_hunk_bytes: usize,
+
+    #[arg(skip)]
+    pub grpc_max_send_queue_bytes: usize,
 
     #[arg(skip)]
     pub max_connections: usize,
@@ -565,11 +568,15 @@ impl ServerConfig {
                 MAX_FRAME_SIZE
             ));
         }
+        if self.grpc_max_send_queue_bytes == 0 {
+            return Err(anyhow!("gRPC maximum send queue must be greater than zero"));
+        }
 
         Ok(GrpcLimits {
             max_concurrent_streams: self.grpc_max_concurrent_streams,
             max_read_buffer_bytes: self.grpc_max_read_buffer_bytes,
             max_inbound_hunk_bytes: self.grpc_max_inbound_hunk_bytes,
+            max_send_queue_bytes: self.grpc_max_send_queue_bytes,
         })
     }
 
@@ -701,6 +708,9 @@ pub struct GrpcSettings {
 
     #[serde(default = "default_grpc_max_inbound_hunk_bytes")]
     pub max_inbound_hunk_bytes: usize,
+
+    #[serde(default = "default_grpc_max_send_queue_bytes")]
+    pub max_send_queue_bytes: usize,
 }
 
 impl Default for GrpcSettings {
@@ -709,6 +719,7 @@ impl Default for GrpcSettings {
             max_concurrent_streams: default_grpc_max_concurrent_streams(),
             max_read_buffer_bytes: default_grpc_max_read_buffer_bytes(),
             max_inbound_hunk_bytes: default_grpc_max_inbound_hunk_bytes(),
+            max_send_queue_bytes: default_grpc_max_send_queue_bytes(),
         }
     }
 }
@@ -733,6 +744,10 @@ const fn default_grpc_max_read_buffer_bytes() -> usize {
 
 const fn default_grpc_max_inbound_hunk_bytes() -> usize {
     DEFAULT_GRPC_MAX_INBOUND_HUNK_BYTES
+}
+
+const fn default_grpc_max_send_queue_bytes() -> usize {
+    DEFAULT_GRPC_MAX_SEND_QUEUE_BYTES
 }
 
 const fn default_max_connections() -> usize {
@@ -998,6 +1013,7 @@ impl TomlConfig {
             grpc_max_concurrent_streams: self.server.grpc.max_concurrent_streams,
             grpc_max_read_buffer_bytes: self.server.grpc.max_read_buffer_bytes,
             grpc_max_inbound_hunk_bytes: self.server.grpc.max_inbound_hunk_bytes,
+            grpc_max_send_queue_bytes: self.server.grpc.max_send_queue_bytes,
             max_connections: self.server.max_connections,
             max_tls_handshakes: self.server.max_tls_handshakes,
             max_connections_per_ip: self.server.max_connections_per_ip,
@@ -1399,6 +1415,7 @@ mod tests {
         assert_eq!(limits.max_concurrent_streams, 128);
         assert_eq!(limits.max_read_buffer_bytes, 64 * 1024);
         assert_eq!(limits.max_inbound_hunk_bytes, 4 * 1024 * 1024);
+        assert_eq!(limits.max_send_queue_bytes, 128 * 1024);
     }
 
     #[test]
@@ -1419,6 +1436,7 @@ mod tests {
                 max_concurrent_streams = 7
                 max_read_buffer_bytes = 65536
                 max_inbound_hunk_bytes = 8192
+                max_send_queue_bytes = 16384
 
                 [[inbounds]]
                 listen = ["127.0.0.1:0"]
@@ -1433,6 +1451,7 @@ mod tests {
         assert_eq!(limits.max_concurrent_streams, 7);
         assert_eq!(limits.max_read_buffer_bytes, 65536);
         assert_eq!(limits.max_inbound_hunk_bytes, 8192);
+        assert_eq!(limits.max_send_queue_bytes, 16384);
 
         let legacy = toml::from_str::<super::TomlConfig>(
             r#"
