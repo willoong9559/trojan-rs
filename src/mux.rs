@@ -1,19 +1,15 @@
 //! Mux.Cool multiplexed TCP and UDP sessions.
 use anyhow::{anyhow, bail, Result};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UdpSocket,
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::JoinSet,
 };
 
@@ -21,6 +17,7 @@ use crate::socks5::Address;
 
 const MAX_SESSIONS: usize = 128;
 const MAX_METADATA: usize = 512;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const DATA: u8 = 1;
 const ERROR: u8 = 2;
 
@@ -139,10 +136,30 @@ fn output_udp(id: u16, source: SocketAddr, data: &[u8]) -> Bytes {
 
 type Datagram = (Bytes, Option<Address>);
 
-enum Event {
-    Frame(Frame),
-    Done(u16, u64),
-    InputClosed,
+struct SessionInput {
+    tx: mpsc::Sender<Datagram>,
+    cancel: oneshot::Sender<()>,
+}
+
+async fn forward_data(slot: &mut Option<SessionInput>, data: Datagram, wait: Duration) {
+    let Some(input) = slot.as_ref() else { return };
+    match input.tx.try_send(data) {
+        Ok(()) => return,
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Err(mpsc::error::TrySendError::Full(data)) => {
+            match input.tx.send_timeout(data, wait).await {
+                Ok(()) => return,
+                Err(mpsc::error::SendTimeoutError::Closed(_)) => {}
+                Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                    if let Some(input) = slot.take() {
+                        let _ = input.cancel.send(());
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    *slot = None;
 }
 
 /// Handles one authenticated mux connection. Each child is constrained by the
@@ -166,94 +183,88 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (read, mut write) = tokio::io::split(stream);
-    let mut read = std::io::Cursor::new(initial).chain(read);
-    let (events_tx, mut events) = mpsc::channel::<Event>(64);
+    let read = AsyncReadExt::chain(std::io::Cursor::new(initial), read);
     let (out_tx, mut outgoing) = mpsc::channel::<Bytes>(64);
+
+    // Keep draining replies even when dispatch is waiting for a child to read.
+    let writer = async move {
+        while let Some(frame) = outgoing.recv().await {
+            tokio::time::timeout(WRITE_TIMEOUT, async {
+                write.write_all(&frame).await?;
+                write.flush().await
+            })
+            .await??;
+        }
+        tokio::time::timeout(WRITE_TIMEOUT, write.shutdown()).await??;
+        Ok(())
+    };
+    tokio::try_join!(dispatch(read, out_tx, peer, udp_only), writer)?;
+    Ok(())
+}
+
+async fn dispatch<R: AsyncRead + Unpin>(
+    mut read: R,
+    out_tx: mpsc::Sender<Bytes>,
+    peer: String,
+    udp_only: bool,
+) -> Result<()> {
+    let mut sessions = HashMap::<u16, Option<SessionInput>>::new();
     let mut tasks = JoinSet::new();
-    let input_tx = events_tx.clone();
-    tasks.spawn(async move {
-        loop {
-            match read_frame(&mut read).await {
-                Ok(Some(frame)) => {
-                    if input_tx.send(Event::Frame(frame)).await.is_err() {
-                        break;
+    while let Some(frame) = read_frame(&mut read).await? {
+        while let Some(finished) = tasks.try_join_next() {
+            sessions.remove(&finished?);
+        }
+        let id = frame.id;
+        match frame.status {
+            1 => {
+                let (network, target) =
+                    frame.target.ok_or_else(|| anyhow!("mux target missing"))?;
+                if sessions.contains_key(&id)
+                    || sessions.len() >= MAX_SESSIONS
+                    || (udp_only && network != 2)
+                {
+                    out_tx.send(output(id, 3, true, None)).await?;
+                    continue;
+                }
+                let (tx, rx) = mpsc::channel(32);
+                if let Some(data) = frame.data {
+                    tx.send((data, None)).await?;
+                }
+                let (cancel, mut cancelled) = oneshot::channel();
+                sessions.insert(id, Some(SessionInput { tx, cancel }));
+                let replies = out_tx.clone();
+                let peer = peer.clone();
+                tasks.spawn(async move {
+                    let failed = tokio::select! {
+                        biased;
+                        Ok(()) = &mut cancelled => true,
+                        result = run_session(id, network, target, rx, replies.clone(), peer) => {
+                            result.is_err() || cancelled.try_recv().is_ok()
+                        }
+                    };
+                    let _ = replies.send(output(id, 3, failed, None)).await;
+                    id
+                });
+            }
+            2 | 3 => {
+                if let Some(slot) = sessions.get_mut(&id) {
+                    if let Some(data) = frame.data {
+                        forward_data(
+                            slot,
+                            (data, frame.target.map(|(_, addr)| addr)),
+                            WRITE_TIMEOUT,
+                        )
+                        .await;
                     }
-                }
-                Ok(None) => {
-                    let _ = input_tx.send(Event::InputClosed).await;
-                    break;
-                }
-                Err(e) => {
-                    tracing::debug!(error = %e, "mux input ended");
-                    let _ = input_tx.send(Event::InputClosed).await;
-                    break;
+                    if frame.status == 3 {
+                        *slot = None;
+                    }
                 }
             }
-        }
-    });
-    let mut sessions: HashMap<u16, (u64, Option<mpsc::Sender<Datagram>>, Arc<AtomicBool>)> =
-        HashMap::new();
-    let mut generation = 0u64;
-    loop {
-        tokio::select! {
-            frame = outgoing.recv() => match frame {
-                Some(frame) => {
-                    tokio::time::timeout(Duration::from_secs(30), async { write.write_all(&frame).await?; write.flush().await }).await??;
-                }
-                None => break,
-            },
-            event = events.recv() => match event {
-                Some(Event::Frame(frame)) => match frame.status {
-                    1 => {
-                        if sessions.contains_key(&frame.id) || sessions.len() >= MAX_SESSIONS {
-                            out_tx.try_send(output(frame.id, 3, true, None)).map_err(|_| anyhow!("mux output queue full"))?;
-                            continue;
-                        }
-                        let (network, target) = frame.target.ok_or_else(|| anyhow!("mux target missing"))?;
-                        if udp_only && network != 2 {
-                            out_tx.try_send(output(frame.id, 3, true, None)).map_err(|_| anyhow!("mux output queue full"))?;
-                            continue;
-                        }
-                        let (tx, rx) = mpsc::channel(32);
-                        if let Some(data) = frame.data { tx.try_send((data, None))?; }
-                        generation = generation.wrapping_add(1);
-                        let current = generation;
-                        let suppress_end = Arc::new(AtomicBool::new(false));
-                        sessions.insert(frame.id, (current, Some(tx), suppress_end.clone()));
-                        let done = events_tx.clone();
-                        let output_tx = out_tx.clone();
-                        let peer = peer.clone();
-                        tasks.spawn(async move {
-                            let result = run_session(frame.id, network, target, rx, output_tx.clone(), peer).await;
-                            if !suppress_end.load(Ordering::Relaxed) {
-                                let _ = output_tx.send(output(frame.id, 3, result.is_err(), None)).await;
-                            }
-                            let _ = done.send(Event::Done(frame.id, current)).await;
-                        });
-                    }
-                    2 | 3 => {
-                        if let Some((_, tx, suppress_end)) = sessions.get_mut(&frame.id) {
-                            if let Some(data) = frame.data {
-                                if tx.as_ref().is_some_and(|tx| tx.try_send((data, frame.target.map(|(_, addr)| addr))).is_err()) {
-                                    suppress_end.store(true, Ordering::Relaxed);
-                                    *tx = None;
-                                    out_tx.try_send(output(frame.id, 3, true, None)).map_err(|_| anyhow!("mux output queue full"))?;
-                                }
-                            }
-                            if frame.status == 3 { *tx = None; }
-                        }
-                    }
-                    4 => {},
-                    _ => bail!("unknown mux status"),
-                },
-                Some(Event::Done(id, current)) => { if sessions.get(&id).is_some_and(|(g, _, _)| *g == current) { sessions.remove(&id); } }
-                Some(Event::InputClosed) | None => break,
-            },
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            4 => {}
+            _ => bail!("unknown mux status"),
         }
     }
-    tasks.abort_all();
-    write.shutdown().await?;
     Ok(())
 }
 
@@ -270,15 +281,33 @@ async fn run_session(
         let (socket, _) = crate::connection::connect_first_available(&peer, &addresses).await?;
         let (mut reader, mut writer) = socket.into_split();
         let mut buf = vec![0; 16 * 1024];
+        let mut pending_write = Bytes::new();
+        let mut pending_reply = None;
         loop {
             tokio::select! {
-                item = input.recv() => match item { Some((data, None)) => writer.write_all(&data).await?, Some((_, Some(_))) => bail!("dynamic UDP target on TCP session"), None => break },
-                result = reader.read(&mut buf) => {
-                    let n = result?; if n == 0 { break; }
-                    output_tx.send(output(id, 2, false, Some(&buf[..n]))).await?;
+                item = input.recv(), if pending_write.is_empty() => match item {
+                    Some((data, None)) => pending_write = data,
+                    Some((_, Some(_))) => bail!("dynamic UDP target on TCP session"),
+                    None => break,
+                },
+                written = writer.write(&pending_write), if !pending_write.is_empty() => {
+                    let n = written?;
+                    if n == 0 { bail!("zero-length write to mux TCP target"); }
+                    pending_write.advance(n);
+                }
+                result = reader.read(&mut buf), if pending_reply.is_none() => {
+                    let n = result?;
+                    if n == 0 { break; }
+                    pending_reply = Some(output(id, 2, false, Some(&buf[..n])));
+                }
+                permit = output_tx.reserve(), if pending_reply.is_some() => {
+                    permit?.send(pending_reply.take().expect("pending mux reply"));
                 }
                 _ = tokio::time::sleep(Duration::from_secs(300)) => break,
             }
+        }
+        if let Some(reply) = pending_reply {
+            output_tx.send(reply).await?;
         }
     } else {
         let remote = *addresses
@@ -326,6 +355,61 @@ async fn recv_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn full_child_queue_resumes_in_order() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (cancel, mut cancelled) = oneshot::channel();
+        tx.send((Bytes::from_static(b"first"), None)).await.unwrap();
+        let mut session = Some(SessionInput { tx, cancel });
+        {
+            let pending = forward_data(
+                &mut session,
+                (Bytes::from_static(b"next"), None),
+                WRITE_TIMEOUT,
+            );
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            assert_eq!(rx.recv().await.unwrap().0, "first");
+            pending.await;
+        }
+        assert_eq!(rx.recv().await.unwrap().0, "next");
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stalled_child_is_cancelled_when_its_queue_wait_expires() {
+        let (tx, _rx) = mpsc::channel(1);
+        let (cancel, cancelled) = oneshot::channel();
+        tx.send((Bytes::from_static(b"first"), None)).await.unwrap();
+        let mut session = Some(SessionInput { tx, cancel });
+        forward_data(
+            &mut session,
+            (Bytes::from_static(b"next"), None),
+            Duration::from_millis(5),
+        )
+        .await;
+        assert!(session.is_none());
+        assert!(cancelled.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn rejection_frame_waits_behind_queued_output() {
+        let tcp_open = [0, 12, 0, 7, 1, 0, 1, 0, 80, 1, 127, 0, 0, 1];
+        let (out, mut replies) = mpsc::channel(1);
+        let earlier = output(1, 2, false, Some(b"reply"));
+        out.send(earlier.clone()).await.unwrap();
+
+        let dispatch = dispatch(&tcp_open[..], out, "test".into(), true);
+        tokio::pin!(dispatch);
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        assert_eq!(replies.recv().await.unwrap(), earlier);
+        dispatch.await.unwrap();
+        assert_eq!(replies.recv().await.unwrap(), output(7, 3, true, None));
+    }
 
     #[tokio::test]
     async fn parses_new_frame_and_payload() {
