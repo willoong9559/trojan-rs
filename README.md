@@ -64,6 +64,10 @@ domain = "tunnel.example.com"
 email = "admin@example.com"
 cache_dir = "/var/lib/trojan-rs/acme"
 staging = false
+# 使用 Cloudflare DNS-01 时取消以下三行注释，填入 Zone ID 和 API Token。
+# [server.acme.cloudflare]
+# zone_id = "0123456789abcdef0123456789abcdef"
+# api_token = "your-cloudflare-api-token"
 
 # 1. 原生 Trojan TCP over 内置 ACME TLS
 [[inbounds]]

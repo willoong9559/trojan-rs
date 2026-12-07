@@ -16,7 +16,7 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_ACME_CACHE_DIR: &str = "/var/lib/trojan-rs/acme";
 
 /// Shared, built-in ACME configuration. Certificates are provisioned and
-/// renewed with TLS-ALPN-01; individual inbounds opt into it with `acme = true`.
+/// renewed for all inbounds that opt in with `acme = true`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AcmeSettings {
@@ -26,7 +26,33 @@ pub struct AcmeSettings {
     pub cache_dir: String,
     #[serde(default)]
     pub staging: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare: Option<CloudflareSettings>,
 }
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CloudflareSettings {
+    pub zone_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token: Option<String>,
+    #[serde(default = "default_cloudflare_token_env")]
+    pub api_token_env: String,
+}
+
+impl std::fmt::Debug for CloudflareSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudflareSettings")
+            .field("zone_id", &self.zone_id)
+            .field("api_token_env", &self.api_token_env)
+            .finish_non_exhaustive()
+    }
+}
+
+fn default_cloudflare_token_env() -> String {
+    "CF_API_TOKEN".into()
+}
+
 /// Settings for a REALITY listener.  The destination is the public TLS site
 /// mirrored for unauthenticated connections (for example `www.example.com:443`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -651,6 +677,36 @@ impl ServerConfig {
         if !acme.domain.contains('.') || acme.domain.starts_with('.') || acme.domain.ends_with('.')
         {
             return Err(anyhow!("ACME domain must be a fully qualified domain name"));
+        }
+        if let Some(cf) = &acme.cloudflare {
+            let domain = acme.domain.strip_prefix("*.").unwrap_or(&acme.domain);
+            if !domain.contains('.')
+                || rustls::pki_types::DnsName::try_from(domain).is_err()
+                || domain.contains('_')
+                || "_acme-challenge.".len() + domain.len() > 253
+            {
+                return Err(anyhow!("DNS-01 requires a fully qualified DNS name"));
+            }
+            if cf.zone_id.len() != 32 || !cf.zone_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(anyhow!(
+                    "Cloudflare zone_id must contain 32 hexadecimal digits"
+                ));
+            }
+            if let Some(token) = &cf.api_token {
+                if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(anyhow!(
+                        "Cloudflare api_token must be a nonempty token without whitespace"
+                    ));
+                }
+            } else if cf.api_token_env.is_empty()
+                || !cf.api_token_env.bytes().enumerate().all(|(i, b)| {
+                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                })
+            {
+                return Err(anyhow!("invalid Cloudflare api_token_env variable name"));
+            }
+        } else if acme.domain.starts_with("*.") {
+            return Err(anyhow!("wildcard certificates require DNS-01"));
         }
         if !acme.email.contains('@') {
             return Err(anyhow!("ACME email must contain '@'"));
@@ -1364,6 +1420,48 @@ mod tests {
             expanded[0].acme.as_ref().unwrap().cache_dir,
             super::DEFAULT_ACME_CACHE_DIR
         );
+    }
+
+    #[test]
+    fn cloudflare_acme_validates_settings_without_network_or_token() {
+        let mut config = test_config();
+        let mut settings: super::AcmeSettings = toml::from_str(
+            r#"
+            domain = "*.example.com"
+            email = "admin@example.com"
+            [cloudflare]
+            zone_id = "0123456789abcdef0123456789abcdef"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.cloudflare.as_ref().unwrap().api_token_env,
+            "CF_API_TOKEN"
+        );
+        let mut valid = |settings: &super::AcmeSettings| {
+            config.acme = Some(settings.clone());
+            config.acme_settings().is_ok()
+        };
+        assert!(valid(&settings));
+        settings.cloudflare.as_mut().unwrap().api_token = Some("valid-test-token".into());
+        assert!(valid(&settings));
+        for token in ["", "  ", "one\ntwo"] {
+            settings.cloudflare.as_mut().unwrap().api_token = Some(token.into());
+            assert!(!valid(&settings));
+        }
+        settings.cloudflare.as_mut().unwrap().api_token = None;
+        settings.domain = "127.0.0.1".into();
+        assert!(!valid(&settings));
+        settings.domain = "*.example.com".into();
+        settings.cloudflare.as_mut().unwrap().api_token_env = "BAD=NAME".into();
+        assert!(!valid(&settings));
+        settings.cloudflare.as_mut().unwrap().api_token_env = "CF_TOKEN_1".into();
+        settings.cloudflare.as_mut().unwrap().zone_id = "../bad".into();
+        assert!(!valid(&settings));
+        settings.cloudflare = None;
+        assert!(!valid(&settings));
+        settings.domain = "www.example.com".into();
+        assert!(valid(&settings));
     }
 
     #[test]

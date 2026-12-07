@@ -35,7 +35,7 @@
 
 - `src/ws.rs` 处理 WebSocket 升级和数据流适配，底层使用 `vendor/lightws/`。
 - `src/grpc/codec.rs`、`connection.rs` 和 `transport.rs` 分别处理 gRPC 消息编解码、HTTP/2 连接和流适配。`src/naiveproxy/` 有独立的 HTTP/2 CONNECT 连接和传输实现。
-- `src/tls.rs` 加载普通 TLS 证书及密钥；`src/acme.rs` 管理内置 ACME 证书及续期。
+- `src/tls.rs` 加载普通 TLS 证书及密钥；`src/acme.rs` 为入口提供 ACME 证书并处理 TLS-ALPN-01 验证。`src/acme/` 负责 DNS-01 签发、续期与 Cloudflare TXT 记录管理。
 - `src/reality.rs` 实现 REALITY 握手与连接流；`src/vision.rs`、`src/vision_tls.rs` 实现 Vision 数据处理和 TLS 直通切换。
 - `src/legacy_direct.rs` 处理旧版 XTLS Direct 流；`src/record_io.rs` 提供按 TLS record 读取的适配，供相关 TLS 数据路径使用。
 

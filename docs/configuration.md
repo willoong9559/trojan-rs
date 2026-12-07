@@ -90,7 +90,29 @@ tls = { cert = "/etc/trojan-rs/cert.der", key = "/etc/trojan-rs/key.der", cert_c
 
 ## ACME
 
-内置 ACME 使用 Let's Encrypt 的 TLS-ALPN-01 挑战，会自动创建账户、签发、续期并在进程内更新证书，不依赖 acme.sh。`domain` 必须解析到本机；该域名的 TCP `443` 必须由设置了 `acme = true` 的入口监听并可从公网访问。`cache_dir` 必须持久化保存，首次验证时可将 `staging = true`，确认成功后改回 `false` 并重启服务以签发正式证书。
+内置 ACME 自动申请和续期 Let's Encrypt 证书，所有启用 `acme = true` 的入口共用一份证书。请持久化 `cache_dir` 并给服务账户读写权限。重启时会读取缓存，证书进入续期窗口后才重新申请。续期成功后，新建 TLS 连接会使用新证书。
+
+默认使用 TLS-ALPN-01。验证时，域名的公网 TCP 443 必须能将 TLS 握手直通启用了 ACME 的入口。
+
+**Cloudflare 代理域名**可以在源站使用 DNS-01。添加 `[server.acme.cloudflare]` 后，验证通过 DNS 的 TXT 记录完成，可以保持橙云开启，源站的 ACME 入口也可以监听 8443 等其他端口。示例中的 Zone ID 应替换为托管该域名的 Cloudflare 区域 ID。
+
+```toml
+[server.acme]
+domain = "tunnel.example.com"
+email = "admin@example.com"
+cache_dir = "/var/lib/trojan-rs/acme"
+staging = false
+
+[server.acme.cloudflare]
+zone_id = "0123456789abcdef0123456789abcdef"
+api_token = "your-cloudflare-api-token"
+```
+
+在 Cloudflare 创建仅对目标区域有 **Zone / DNS / Edit** 权限的 API Token，将其填入 `api_token`。保存配置并重启服务即可生效。
+
+如果使用环境变量，省略 `api_token` 即可从 `CF_API_TOKEN` 读取，也可以通过 `api_token_env` 指定变量名。填写 `api_token` 时优先使用配置文件中的值。
+
+服务需要能通过 HTTPS 访问 Let's Encrypt、Cloudflare API 和 `cloudflare-dns.com`。签发时会新增 `_acme-challenge` TXT 记录，确认解析后提交验证，并按记录 ID 清理。单个 `domain` 也可使用通配符，如 `"*.example.com"`。首次部署可先设置 `staging = true` 测试，再改为 `false` 并重启。测试环境和生产环境各自缓存账户与证书。
 
 ## 协议支持
 

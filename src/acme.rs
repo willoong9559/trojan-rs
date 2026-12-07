@@ -1,3 +1,6 @@
+mod cloudflare;
+mod dns;
+
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use std::sync::Arc;
@@ -24,13 +27,20 @@ const MAX_RECORDED_CLIENT_HELLO: usize = 128 * 1024;
 /// inbounds. Each inbound obtains its own ALPN-specific TLS configuration.
 #[derive(Clone)]
 pub struct AcmeManager {
-    acceptor: AcmeAcceptor,
-    resolver: Arc<tokio_rustls_acme::ResolvesServerCertAcme>,
+    acceptor: Option<AcmeAcceptor>,
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
 }
 
 impl AcmeManager {
     pub fn new(settings: &AcmeSettings) -> Result<Self> {
         prepare_cache_dir(&settings.cache_dir)?;
+
+        if let Some(cf) = &settings.cloudflare {
+            return Ok(Self {
+                acceptor: None,
+                resolver: dns::start(settings, cf)?,
+            });
+        }
 
         let mut state = AcmeConfig::new([settings.domain.as_str()])
             .contact_push(format!("mailto:{}", settings.email))
@@ -49,14 +59,16 @@ impl AcmeManager {
             }
         });
 
-        Ok(Self { acceptor, resolver })
+        Ok(Self {
+            acceptor: Some(acceptor),
+            resolver,
+        })
     }
 
     pub fn tls_for_transport(&self, transport_mode: TransportMode) -> AcmeTls {
-        let resolver: Arc<dyn rustls::server::ResolvesServerCert> = self.resolver.clone();
         let mut tls_config = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_cert_resolver(resolver);
+            .with_cert_resolver(self.resolver.clone());
         tls_config.alpn_protocols = match transport_mode {
             TransportMode::Grpc | TransportMode::Tcp => {
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()]
@@ -75,12 +87,27 @@ impl AcmeManager {
 /// TLS handling for one ACME-enabled inbound.
 #[derive(Clone)]
 pub struct AcmeTls {
-    acceptor: AcmeAcceptor,
+    acceptor: Option<AcmeAcceptor>,
     tls_config: Arc<rustls::ServerConfig>,
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
 }
 
 impl AcmeTls {
+    async fn client_hello<S>(
+        &self,
+        stream: S,
+    ) -> io::Result<Option<tokio_rustls::StartHandshake<S>>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        match &self.acceptor {
+            Some(acceptor) => acceptor.accept(stream).await,
+            None => tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream)
+                .await
+                .map(Some),
+        }
+    }
+
     /// Preserve ACME TLS-ALPN-01 handling while replaying ordinary
     /// ClientHello bytes into the separate legacy rustls implementation.
     pub async fn accept_legacy<S>(
@@ -92,7 +119,7 @@ impl AcmeTls {
     {
         let start = tokio::time::timeout(
             Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
-            self.acceptor.accept(RecordingIo::new(stream)),
+            self.client_hello(RecordingIo::new(stream)),
         )
         .await
         .context("TLS ClientHello timeout")??;
@@ -112,7 +139,7 @@ impl AcmeTls {
     {
         let start_handshake = tokio::time::timeout(
             Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
-            self.acceptor.accept(stream),
+            self.client_hello(stream),
         )
         .await
         .context("TLS ClientHello timeout")??;
@@ -344,7 +371,7 @@ mod legacy_acme_tests {
             .with_cert_resolver(resolver.clone());
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acme = AcmeTls {
-            acceptor: state.acceptor(),
+            acceptor: Some(state.acceptor()),
             tls_config: Arc::new(config),
             resolver: resolver.clone(),
         };
@@ -429,7 +456,7 @@ mod legacy_acme_tests {
             .with_cert_resolver(resolver.clone());
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acme = AcmeTls {
-            acceptor: state.acceptor(),
+            acceptor: Some(state.acceptor()),
             tls_config: Arc::new(cfg),
             resolver: resolver.clone(),
         };
