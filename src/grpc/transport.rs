@@ -14,11 +14,7 @@ use super::codec::{encode_grpc_message, parse_grpc_header};
 use super::{GrpcLimits, MAX_FRAME_SIZE};
 
 const INIT_BUF: usize = 16 * 1024;
-// Keep one Hunk well below a peer's initial HTTP/2 connection window. Some
-// gRPC clients only return flow-control credit after a complete Hunk has been
-// decoded; large Hunks from several multiplexed streams can otherwise leave
-// every stream waiting on a partial message.
-const MAX_OUTBOUND_GRPC_PAYLOAD_BYTES: usize = 1024;
+const MAX_OUTBOUND_GRPC_PAYLOAD_BYTES: usize = 8 * 1024;
 
 /// gRPC 传输层（兼容 v2ray）
 ///
