@@ -21,23 +21,38 @@
 - `src/server.rs` 创建入口及其协议、传输和安全状态，运行监听循环，并在连接建立后选择握手与传输处理方式。
 - `src/listener.rs` 封装 TCP 和 Unix 监听器、连接流以及 IPv6 `v6-only` 绑定。Unix socket 相关代码按平台编译。
 - `src/connection_limits.rs` 管理所有入口共享的连接数、每 IP 连接数和并发 TLS 握手限制。配额随连接或握手许可释放；热加载更新限制时保留已有计数。
-- `src/outbound.rs` 实现目标地址、域名和端口的出站策略；新配置生效后，后续目标连接使用更新后的策略。
 
-## 协议与转发
+## 入站代理协议
 
-- `src/handlers/` 负责协议分发及认证后的请求处理：`trojan.rs` 处理 Trojan 请求，`vless.rs` 和 `vmess.rs` 分别处理 VLESS、VMess；`mod.rs` 放共享分发、旧版 Direct 和 gRPC 收尾逻辑。
-- `src/vless.rs` 负责 VLESS 请求与附加字段解析；`src/vmess.rs` 负责 VMess 认证、请求头和数据分块处理。
-- `src/shadowsocks.rs` 处理 Shadowsocks TCP 数据流；NaiveProxy 的 HTTP/2 CONNECT 处理位于 `src/naiveproxy/`。
-- `src/udp.rs` 处理 Trojan、VLESS 和 VMess 的 UDP 转发；`src/mux.rs` 处理 Mux.Cool 和 XUDP，`src/packetaddr.rs` 处理 packetaddr 编码及转发。
-- `src/socks5.rs` 定义目标地址解析和编码；`src/connection.rs` 负责共享目标拨号及 TCP 转发入口，`src/relay.rs` 负责双向复制和空闲超时。
+- `src/handlers/mod.rs` 分发协议请求，并处理旧版 Direct 分发与 gRPC 流收尾。
+- Trojan 请求由 `src/handlers/trojan.rs` 处理。
+- VLESS 的请求头和附加字段由 `src/vless.rs` 解析，请求由 `src/handlers/vless.rs` 处理。
+- VMess 的认证、请求头和数据分块由 `src/vmess.rs` 处理，请求由 `src/handlers/vmess.rs` 分发。
+- `src/shadowsocks.rs` 处理 Shadowsocks TCP 数据流。
+- NaiveProxy 自带 HTTP/2 CONNECT 实现。`src/naiveproxy/connection.rs` 处理 CONNECT 请求、认证和填充协商，`src/naiveproxy/transport.rs` 读写隧道数据和填充记录。
 
-## 传输与安全
+## WebSocket 与 gRPC 传输
 
-- `src/ws.rs` 处理 WebSocket 升级和数据流适配，底层使用 `vendor/lightws/`。
-- `src/grpc/codec.rs`、`connection.rs` 和 `transport.rs` 分别处理 gRPC 消息编解码、HTTP/2 连接和流适配。`src/naiveproxy/` 有独立的 HTTP/2 CONNECT 连接和传输实现。
-- `src/tls.rs` 加载普通 TLS 证书及密钥；`src/acme.rs` 为入口提供 ACME 证书并处理 TLS-ALPN-01 验证。`src/acme/` 负责 DNS-01 签发、续期与 Cloudflare TXT 记录管理。
-- `src/reality.rs` 实现 REALITY 握手与连接流；`src/vision.rs`、`src/vision_tls.rs` 实现 Vision 数据处理和 TLS 直通切换。
-- `src/legacy_direct.rs` 处理旧版 XTLS Direct 流；`src/record_io.rs` 提供按 TLS record 读取的适配，供相关 TLS 数据路径使用。
+- `src/ws.rs` 使用 `vendor/lightws/` 完成 WebSocket 升级，并将 WebSocket 消息适配为字节流。
+- `src/grpc/connection.rs` 管理 HTTP/2 连接和请求流，`src/grpc/codec.rs` 编解码 gRPC Hunk，`src/grpc/transport.rs` 将请求流适配为支持流控的双向字节流。
+
+## 目标连接与转发
+
+- `src/socks5.rs` 解析和编码协议共用的目标地址。`src/outbound.rs` 按地址、域名和端口检查出站策略。
+- `src/connection.rs` 提供目标拨号和 TCP 转发入口，`src/relay.rs` 负责双向复制和空闲超时。
+- `src/udp.rs` 处理 Trojan、VLESS 和 VMess 的 UDP 转发。
+- `src/mux.rs` 处理 Mux.Cool 子会话和 XUDP，`src/packetaddr.rs` 处理带地址的数据报编码与转发。
+
+## TLS、REALITY 与证书
+
+- `src/tls.rs` 加载静态 TLS 证书和私钥。
+- `src/acme.rs` 向入口提供自动签发的证书，并处理 TLS-ALPN-01 验证。`src/acme/dns.rs` 管理 DNS-01 签发与续期，`src/acme/cloudflare.rs` 管理验证所需的 TXT 记录。
+- `src/reality.rs` 实现 REALITY 握手与连接流。
+
+## XTLS 流控
+
+- `src/vision.rs` 和 `src/vision_tls.rs` 处理 Vision 数据流及 TLS 直通切换。
+- `src/legacy_direct.rs` 处理旧版 XTLS Direct 流。`src/record_io.rs` 提供按 TLS 记录读取数据的适配器。
 
 ## 一条连接如何经过代码
 
@@ -55,4 +70,4 @@
 cargo test
 ```
 
-部分测试会在本机创建 TCP、UDP 或 Unix socket，需要运行环境允许绑定本地地址。`src/bin/trojan_bench.rs` 及 `scripts/` 提供基准测试辅助程序；性能与客户端兼容性仍需要结合具体场景联调。
+部分测试会在本机创建 TCP、UDP 或 Unix socket，需要运行环境允许绑定本地地址。`src/bin/trojan_bench.rs` 及 `scripts/` 提供基准测试辅助程序。

@@ -13,9 +13,8 @@ use tracing::warn;
 use crate::grpc::GrpcLimits;
 
 const INIT_BUF: usize = 16 * 1024;
-// Keep the same small, fair outbound unit as the gRPC transport.  NaiveProxy
-// wraps the first eight units in its PaddedData record format.
-const MAX_OUTBOUND_PAYLOAD_BYTES: usize = 1024;
+const MAX_PADDED_PAYLOAD_BYTES: usize = 1024;
+const MAX_PLAIN_WRITE_BYTES: usize = 16 * 1024;
 const FIRST_PADDINGS: u8 = 8;
 
 /// An HTTP/2 CONNECT byte stream with NaiveProxy's negotiated first-eight
@@ -320,7 +319,7 @@ impl AsyncWrite for NaiveH2Transport {
                     let padding_len = rand::rng().random_range(0..=padding_limit);
                     let count = buf
                         .len()
-                        .min(MAX_OUTBOUND_PAYLOAD_BYTES)
+                        .min(MAX_PADDED_PAYLOAD_BYTES)
                         .min(capacity - 3 - padding_len);
                     let mut frame = BytesMut::with_capacity(3 + count + padding_len);
                     frame.extend_from_slice(&(count as u16).to_be_bytes());
@@ -347,7 +346,7 @@ impl AsyncWrite for NaiveH2Transport {
                     )));
                 }
                 self.send_stream
-                    .reserve_capacity(buf.len().min(MAX_OUTBOUND_PAYLOAD_BYTES) + 3 + 255);
+                    .reserve_capacity(buf.len().min(MAX_PADDED_PAYLOAD_BYTES) + 3 + 255);
                 match self.send_stream.poll_capacity(cx) {
                     Poll::Ready(Some(Ok(cap))) if cap >= 4 => continue,
                     Poll::Ready(Some(Ok(_))) => continue,
@@ -364,7 +363,7 @@ impl AsyncWrite for NaiveH2Transport {
                 }
             }
         }
-        let count = buf.len().min(MAX_OUTBOUND_PAYLOAD_BYTES);
+        let count = buf.len().min(MAX_PLAIN_WRITE_BYTES);
         self.set_outbound_frame(&buf[..count]);
         let _ = self.poll_send_frame(cx);
         Poll::Ready(Ok(count))
@@ -520,12 +519,22 @@ mod send_flow_tests {
                     GrpcLimits::default(),
                     padding,
                 );
-                stream.write_all(b"B").await.unwrap();
+                if padding {
+                    for _ in 0..FIRST_PADDINGS {
+                        stream.write_all(b"B").await.unwrap();
+                    }
+                }
+                let payload = vec![0x5a; MAX_PLAIN_WRITE_BYTES + 1];
+                assert_eq!(stream.write(&payload).await.unwrap(), 16 * 1024);
                 stream.shutdown().await.unwrap();
             });
             while connection.accept().await.is_some() {}
         });
-        let (mut sender, connection) = client::handshake(client_io).await.unwrap();
+        let (mut sender, connection) = client::Builder::new()
+            .initial_window_size(511)
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
         let driver = tokio::spawn(connection);
         let request = || {
             Request::builder()
@@ -553,13 +562,15 @@ mod send_flow_tests {
             data.extend_from_slice(&chunk);
             body.flow_control().release_capacity(chunk.len()).unwrap();
         }
+        let mut wire = data.as_slice();
         if padding {
-            assert_eq!(u16::from_be_bytes([data[0], data[1]]), 1);
-            assert_eq!(data[3], b'B');
-            assert_eq!(data.len(), 4 + data[2] as usize);
-        } else {
-            assert_eq!(data, b"B");
+            for _ in 0..FIRST_PADDINGS {
+                assert_eq!(u16::from_be_bytes([wire[0], wire[1]]), 1);
+                assert_eq!(wire[3], b'B');
+                wire = &wire[4 + wire[2] as usize..];
+            }
         }
+        assert_eq!(wire, vec![0x5a; 16 * 1024]);
         server_task.abort();
         driver.abort();
     }
